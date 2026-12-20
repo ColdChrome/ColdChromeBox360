@@ -1,15 +1,55 @@
-// ColdChromeBox360 - history (seq_theory). Scheduled for Phase 3.
+// ColdChromeBox360 - 64-step Undo/Redo (seq_theory). Phase 3.
 //
-// 64-step Undo/Redo command ring buffer feeding the Quick Menu's step-flash feedback.
-//
-// Phase 1 fixes this module's place in the build and its entry point; the implementation lands in
-// Phase 3 (docs/ROADMAP.md).
+// A ring of 64 commands. Each command stores the minimal before/after delta it needs (a step, a
+// track's parameters, or a whole pattern for pattern-level operations) in fixed-size storage: no
+// allocation. Undo/redo report which cells changed so the UI can flash them.
 #ifndef CC_HISTORY_H
 #define CC_HISTORY_H
 
 #include <stdbool.h>
+#include <stdint.h>
 
-// Returns false until the module is implemented.
-bool cc_history_init(void);
+#include "song.h"
+
+enum {
+	CC_HISTORY_DEPTH = 64,
+};
+
+typedef enum {
+	CC_CMD_STEP = 0,        // one step of one track
+	CC_CMD_TRACK_PARAMS,    // a track's cc_track_t
+	CC_CMD_PATTERN,         // a whole pattern slot (paste, reset track, generate)
+	CC_CMD_SONG_SETTINGS,   // bpm, swing, genre, key, scale, seed, energy, vibe
+	CC_CMD_CHAIN,           // the arranger chain
+} cc_cmd_kind_t;
+
+typedef struct {
+	uint8_t kind;      // cc_cmd_kind_t
+	uint8_t slot;      // pattern slot
+	uint8_t track;
+	uint8_t step;
+	char label[40];    // "Step 08 Toggle", "Paste Pattern A2" (shown in the Quick Menu)
+} cc_cmd_info_t;
+
+typedef struct {
+	uint8_t kind, slot, track, step; // what changed (for the step-flash)
+	bool whole_pattern;
+} cc_history_flash_t;
+
+void cc_history_init(void);
+// Call BEFORE mutating the song: records the "before" state for the command; then mutate, then
+// cc_history_commit() records "after". Begin without commit is discarded by the next begin.
+void cc_history_begin(const cc_song_t *song, const cc_cmd_info_t *info);
+void cc_history_commit(const cc_song_t *song);
+bool cc_history_undo(cc_song_t *song, cc_history_flash_t *flash);
+bool cc_history_redo(cc_song_t *song, cc_history_flash_t *flash);
+uint32_t cc_history_count(void);      // undoable commands (0..64)
+uint32_t cc_history_redo_count(void);
+// i = 0 is the most recent undoable command.
+const cc_cmd_info_t *cc_history_peek(uint32_t i);
+const cc_cmd_info_t *cc_history_peek_redo(void);
+void cc_history_clear(void);
+
+bool cc_history_init_ok(void); // returns true
 
 #endif

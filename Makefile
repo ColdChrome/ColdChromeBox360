@@ -15,9 +15,9 @@ HOST_CC ?= cc
 HOST_CFLAGS := -std=gnu17 -O2 -g -Wall -Wextra -Werror -pthread -Isrc
 # Trap the allocator so tests can prove the audio render path never touches the heap.
 HOST_LDFLAGS := -pthread -lm -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -Wl,--wrap=free
-HOST_SRCS := src/core/cc_log.c src/core/cc_pool.c src/core/cc_thread.c src/audio/audio_thread.c \
-	src/input/controllers.c src/ui/theme.c src/ui/renderer.c src/ui/blades.c src/sequencer/pattern.c \
-	tests/host/test_main.c
+# Every source builds on the host (xsdk-only code sits behind CC_TARGET_XBOX360), plus every test file.
+APP_SRCS := $(sort $(shell find src -name '*.c'))
+HOST_SRCS := $(filter-out src/main.c,$(APP_SRCS)) $(sort $(wildcard tests/host/*.c))
 
 .PHONY: all xex xsdk test preview clean
 
@@ -35,14 +35,14 @@ xex:
 xsdk:
 	$(MAKE) -C $(XSDK) -j$(JOBS) TOOLCHAIN=$(XSDK_TOOLCHAIN)/bin/powerpc-xsdk-elf-
 
-$(BUILD)/host/cc_tests: $(HOST_SRCS) $(wildcard src/*/*.h src/core/*.h tests/host/*.h)
+$(BUILD)/host/cc_tests: $(HOST_SRCS) $(shell find src tests -name '*.h')
 	@mkdir -p $(dir $@)
 	$(HOST_CC) $(HOST_CFLAGS) $(HOST_SRCS) -o $@ $(HOST_LDFLAGS)
 
 test: $(BUILD)/host/cc_tests
 	./$(BUILD)/host/cc_tests
 
-PREVIEW_SRCS := $(filter-out tests/host/test_main.c,$(HOST_SRCS)) tools/preview/preview_dump.c
+PREVIEW_SRCS := $(filter-out src/main.c,$(APP_SRCS)) tools/preview/preview_dump.c
 
 # PNG previews of every blade in both themes, rendered on the PC (needs python3 with numpy + Pillow).
 preview:

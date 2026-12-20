@@ -44,22 +44,14 @@ void __wrap_free(void *p)
 	__real_free(p);
 }
 
-// --- Tiny harness -----------------------------------------------------------------------------
-static int g_failed, g_passed;
-#define EXPECT(cond)                                                                   \
-	do {                                                                               \
-		if (cond) {                                                                    \
-			g_passed++;                                                                \
-		} else {                                                                       \
-			g_failed++;                                                                \
-			fprintf(stderr, "  FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);          \
-		}                                                                              \
-	} while (0)
-#define RUN(fn)                                \
-	do {                                       \
-		fprintf(stderr, "test %s\n", #fn);     \
-		fn();                                  \
-	} while (0)
+#include "test_harness.h"
+
+int g_failed, g_passed;
+
+unsigned long cc_test_heap_calls(void)
+{
+	return __atomic_load_n(&g_allocs, __ATOMIC_RELAXED);
+}
 
 // --- Endian -----------------------------------------------------------------------------------
 static void test_endian(void)
@@ -438,6 +430,19 @@ int main(void)
 	RUN(test_input);
 	RUN(test_theme);
 	RUN(test_blades_frame);
+	// Role suites (each tests/host/test_<role>.c defines one; missing ones are skipped).
+	if (test_suite_seq_theory)
+		RUN(test_suite_seq_theory);
+	if (test_suite_dsp_audio)
+		RUN(test_suite_dsp_audio);
+	if (test_suite_storage_crate)
+		RUN(test_suite_storage_crate);
+	if (test_suite_ui_blades)
+		RUN(test_suite_ui_blades);
+	if (test_suite_io_net)
+		RUN(test_suite_io_net);
+	if (test_suite_integration)
+		RUN(test_suite_integration);
 	fprintf(stderr, "\n%d checks passed, %d failed\n", g_passed, g_failed);
 	return g_failed ? 1 : 0;
 }

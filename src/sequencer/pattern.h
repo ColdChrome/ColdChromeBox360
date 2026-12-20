@@ -15,9 +15,18 @@ enum {
 	CC_STEPS_PER_PAGE = 16,
 };
 
+enum {
+	CC_STEP_ACCENT = 1u << 0, // 303-style accent / drum accent
+	CC_STEP_SLIDE = 1u << 1,  // glide into this note (bass, lead)
+	CC_STEP_TIE = 1u << 2,    // hold from the previous step, no retrigger
+	CC_STEP_FLAM = 1u << 3,   // drum flam / ratchet
+};
+
 typedef struct {
 	uint8_t velocity; // 0 = off, 1..127
-	int8_t pitch;     // semitone offset from the track's root
+	int8_t pitch;     // melodic tracks: semitones from the song key's root (chord track: chord root)
+	uint8_t flags;    // CC_STEP_*
+	uint8_t chord;    // chord track: quality index (theory.h); drum tracks: ratchet count 0..3
 } cc_step_t;
 
 typedef struct {
