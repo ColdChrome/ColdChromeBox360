@@ -1,0 +1,443 @@
+// ColdChromeBox360 host unit tests: the platform-independent Phase 1 modules, built natively.
+// Linked with --wrap=malloc/calloc/realloc/free so the audio tests can prove zero heap use.
+#include <math.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "audio/audio_thread.h"
+#include "core/cc_endian.h"
+#include "core/cc_pool.h"
+#include "core/cc_spsc.h"
+#include "input/controllers.h"
+#include "ui/blades.h"
+#include "ui/easing.h"
+#include "ui/renderer.h"
+#include "ui/theme.h"
+
+// --- Allocation trap --------------------------------------------------------------------------
+void *__real_malloc(size_t);
+void *__real_calloc(size_t, size_t);
+void *__real_realloc(void *, size_t);
+void __real_free(void *);
+static unsigned long g_allocs;
+void *__wrap_malloc(size_t n)
+{
+	__atomic_add_fetch(&g_allocs, 1, __ATOMIC_RELAXED);
+	return __real_malloc(n);
+}
+void *__wrap_calloc(size_t a, size_t b)
+{
+	__atomic_add_fetch(&g_allocs, 1, __ATOMIC_RELAXED);
+	return __real_calloc(a, b);
+}
+void *__wrap_realloc(void *p, size_t n)
+{
+	__atomic_add_fetch(&g_allocs, 1, __ATOMIC_RELAXED);
+	return __real_realloc(p, n);
+}
+void __wrap_free(void *p)
+{
+	if (p)
+		__atomic_add_fetch(&g_allocs, 1, __ATOMIC_RELAXED);
+	__real_free(p);
+}
+
+// --- Tiny harness -----------------------------------------------------------------------------
+static int g_failed, g_passed;
+#define EXPECT(cond)                                                                   \
+	do {                                                                               \
+		if (cond) {                                                                    \
+			g_passed++;                                                                \
+		} else {                                                                       \
+			g_failed++;                                                                \
+			fprintf(stderr, "  FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);          \
+		}                                                                              \
+	} while (0)
+#define RUN(fn)                                \
+	do {                                       \
+		fprintf(stderr, "test %s\n", #fn);     \
+		fn();                                  \
+	} while (0)
+
+// --- Endian -----------------------------------------------------------------------------------
+static void test_endian(void)
+{
+	const uint8_t b[9] = { 0xEE, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08 };
+	EXPECT(cc_rd_le16(b + 1) == 0x0201);
+	EXPECT(cc_rd_be16(b + 1) == 0x0102);
+	EXPECT(cc_rd_le32(b + 1) == 0x04030201u); // unaligned
+	EXPECT(cc_rd_be32(b + 1) == 0x01020304u);
+	EXPECT(cc_rd_le64(b + 1) == 0x0807060504030201ull);
+	EXPECT(cc_rd_be64(b + 1) == 0x0102030405060708ull);
+	uint8_t o[8];
+	cc_wr_be32(o, 0x58333647u); // "X36G"
+	EXPECT(memcmp(o, "X36G", 4) == 0);
+	cc_wr_le32(o, CC_FOURCC('R', 'I', 'F', 'F'));
+	EXPECT(memcmp(o, "FFIR", 4) == 0);
+	cc_wr_le16(o, 0xBEEF);
+	EXPECT(o[0] == 0xEF && o[1] == 0xBE);
+	cc_wr_be64(o, 0x1122334455667788ull);
+	EXPECT(o[0] == 0x11 && o[7] == 0x88);
+	EXPECT(CC_BSWAP16(0x1234) == 0x3412);
+	EXPECT(CC_BSWAP32(0x12345678u) == 0x78563412u);
+	EXPECT(CC_BSWAP64(0x0102030405060708ull) == 0x0807060504030201ull);
+	EXPECT(CC_LE32(CC_LE32(0xCAFEBABEu)) == 0xCAFEBABEu);
+	// A RIFF/WAV fmt chunk parsed through the helpers.
+	const uint8_t fmt[16] = { 0x01, 0x00, 0x02, 0x00, 0x80, 0xBB, 0x00, 0x00, 0x00, 0xEE, 0x02, 0x00, 0x04, 0x00,
+		0x10, 0x00 };
+	EXPECT(cc_rd_le16(fmt) == 1);
+	EXPECT(cc_rd_le16(fmt + 2) == 2);
+	EXPECT(cc_rd_le32(fmt + 4) == 48000);
+	EXPECT(cc_rd_le32(fmt + 8) == 192000);
+	EXPECT(cc_rd_le16(fmt + 14) == 16);
+	const uint8_t pcm_le[4] = { 0x00, 0x80, 0xFF, 0x7F };
+	int16_t pcm[2];
+	cc_pcm16_le_to_host(pcm, pcm_le, 2);
+	EXPECT(pcm[0] == -32768 && pcm[1] == 32767);
+	uint8_t back[4];
+	cc_pcm16_host_to_le(back, pcm, 2);
+	EXPECT(memcmp(back, pcm_le, 4) == 0);
+	uint8_t f[4];
+	cc_wr_be_f32(f, 1.0f);
+	EXPECT(f[0] == 0x3F && f[1] == 0x80 && cc_rd_be_f32(f) == 1.0f);
+	cc_wr_le_f32(f, -2.5f);
+	EXPECT(cc_rd_le_f32(f) == -2.5f);
+}
+
+// --- SPSC -------------------------------------------------------------------------------------
+enum { STRESS_COUNT = 2000000 };
+static cc_spsc_t g_stress_q;
+static uint32_t g_stress_storage[256];
+
+static void *stress_producer(void *arg)
+{
+	(void)arg;
+	for (uint32_t i = 0; i < STRESS_COUNT;) {
+		if (cc_spsc_push(&g_stress_q, &i))
+			i++;
+	}
+	return NULL;
+}
+
+static void test_spsc(void)
+{
+	uint64_t storage[4];
+	cc_spsc_t q;
+	EXPECT(!cc_spsc_init(&q, storage, 3, 8)); // not a power of two
+	EXPECT(cc_spsc_init(&q, storage, 4, 8));
+	for (uint64_t i = 0; i < 4; i++)
+		EXPECT(cc_spsc_push(&q, &i));
+	uint64_t v = 7;
+	EXPECT(!cc_spsc_push(&q, &v));
+	EXPECT(cc_spsc_count(&q) == 4);
+	for (uint64_t i = 0; i < 4; i++) {
+		EXPECT(cc_spsc_pop(&q, &v));
+		EXPECT(v == i);
+	}
+	EXPECT(!cc_spsc_pop(&q, &v));
+	// Wrap-around across the 32-bit index boundary.
+	q.head = q.tail = 0xFFFFFFFEu;
+	for (uint64_t i = 0; i < 4; i++)
+		EXPECT(cc_spsc_push(&q, &i));
+	for (uint64_t i = 0; i < 4; i++) {
+		EXPECT(cc_spsc_pop(&q, &v));
+		EXPECT(v == i);
+	}
+
+	// Two-thread stress: every value arrives exactly once, in order.
+	EXPECT(cc_spsc_init(&g_stress_q, g_stress_storage, 256, sizeof(uint32_t)));
+	pthread_t producer;
+	pthread_create(&producer, NULL, stress_producer, NULL);
+	uint32_t expected = 0;
+	bool in_order = true;
+	while (expected < STRESS_COUNT) {
+		uint32_t got;
+		if (cc_spsc_pop(&g_stress_q, &got)) {
+			if (got != expected)
+				in_order = false;
+			expected++;
+		}
+	}
+	pthread_join(producer, NULL);
+	EXPECT(in_order);
+	EXPECT(expected == STRESS_COUNT);
+}
+
+// --- Pools ------------------------------------------------------------------------------------
+static void test_pools(void)
+{
+	static uint8_t mem[1024];
+	cc_arena_t a;
+	cc_arena_init(&a, "test", mem, sizeof mem);
+	uint8_t *p1 = cc_arena_alloc(&a, 10, 1);
+	uint8_t *p2 = cc_arena_alloc(&a, 16, 64);
+	EXPECT(p1 == mem);
+	EXPECT(p2 && ((uintptr_t)p2 & 63) == 0);
+	const size_t mark = cc_arena_mark(&a);
+	EXPECT(cc_arena_alloc(&a, 2000, 1) == NULL);
+	EXPECT(cc_arena_alloc(&a, 100, 3) == NULL); // bad alignment
+	cc_arena_reset_to(&a, mark);
+	EXPECT(cc_arena_mark(&a) == mark);
+
+	static uint8_t blocks[8 * 32];
+	static uint32_t links[8];
+	cc_block_pool_t bp;
+	EXPECT(cc_block_pool_init(&bp, blocks, 32, 8, links));
+	void *got[9];
+	for (int i = 0; i < 8; i++)
+		got[i] = cc_block_pool_alloc(&bp);
+	got[8] = cc_block_pool_alloc(&bp);
+	EXPECT(got[8] == NULL);
+	bool distinct = true;
+	for (int i = 0; i < 8; i++)
+		for (int j = i + 1; j < 8; j++)
+			if (got[i] == got[j] || !got[i])
+				distinct = false;
+	EXPECT(distinct);
+	EXPECT(bp.in_use == 8);
+	cc_block_pool_free(&bp, got[3]);
+	EXPECT(cc_block_pool_alloc(&bp) == got[3]);
+	for (int i = 0; i < 8; i++)
+		cc_block_pool_free(&bp, got[i]);
+	EXPECT(bp.in_use == 0);
+}
+
+// --- Audio ------------------------------------------------------------------------------------
+void cc_audio_host_process_block(uint32_t block_index);
+
+static void test_audio_engine(void)
+{
+	static cc_audio_engine_t e; // static: engines live in pools, never on small stacks
+	static int16_t out[CC_AUDIO_BLOCK * 2];
+	cc_audio_tables_init();
+	cc_audio_engine_init(&e);
+	cc_audio_engine_render_s16(&e, out, CC_AUDIO_BLOCK);
+	bool silent = true;
+	for (int i = 0; i < CC_AUDIO_BLOCK * 2; i++)
+		silent = silent && out[i] == 0;
+	EXPECT(silent);
+
+	// Test tone: 440 Hz at -12 dBFS * master 0.8 -> peak ~0.2 FS; ~2.35 cycles per block.
+	const cc_audio_cmd_t tone = { .type = CC_AUDIO_CMD_TEST_TONE, .value = 1.0f };
+	cc_audio_engine_command(&e, &tone);
+	int crossings = 0;
+	int16_t peak = 0;
+	for (int b = 0; b < 375; b++) { // 2 s
+		cc_audio_engine_render_s16(&e, out, CC_AUDIO_BLOCK);
+		for (int i = 1; i < CC_AUDIO_BLOCK; i++) {
+			if (out[2 * (i - 1)] < 0 && out[2 * i] >= 0)
+				crossings++;
+			if (out[2 * i] > peak)
+				peak = out[2 * i];
+			if (out[2 * i] != out[2 * i + 1])
+				silent = false; // reuse as "stereo identical" flag below
+		}
+	}
+	EXPECT(crossings >= 878 && crossings <= 882); // 440 Hz over 2 s, minus block-boundary misses
+	EXPECT(peak > 6400 && peak < 6700);           // 0.25 * 0.8 * 32767 = 6553
+
+	// Panic silences immediately.
+	const cc_audio_cmd_t panic = { .type = CC_AUDIO_CMD_PANIC };
+	cc_audio_engine_command(&e, &panic);
+	cc_audio_engine_render_s16(&e, out, CC_AUDIO_BLOCK);
+	EXPECT(out[0] == 0 && out[CC_AUDIO_BLOCK] == 0);
+
+	// Notes decay and free their voices; stealing caps at the voice count.
+	for (int n = 0; n < CC_AUDIO_MAX_VOICES + 5; n++) {
+		const cc_audio_cmd_t on = { .type = CC_AUDIO_CMD_NOTE_ON, .track = (uint8_t)(n & 7), .note = (uint8_t)(48 + n),
+			.velocity = 100 };
+		cc_audio_engine_command(&e, &on);
+	}
+	EXPECT(cc_audio_engine_active_voices(&e) == CC_AUDIO_MAX_VOICES);
+	for (int b = 0; b < 200; b++) // ~1 s > 0.35 s decay to -60 dB and the 1e-4 cut-off
+		cc_audio_engine_render_s16(&e, out, CC_AUDIO_BLOCK);
+	EXPECT(cc_audio_engine_active_voices(&e) == 0);
+
+	// Parameters clamp; NaN is ignored.
+	const cc_audio_cmd_t gain = { .type = CC_AUDIO_CMD_SET_PARAM, .param = CC_AUDIO_PARAM_MASTER_GAIN, .value = 99.0f };
+	cc_audio_engine_command(&e, &gain);
+	EXPECT(e.params[CC_AUDIO_PARAM_MASTER_GAIN] == 1.5f);
+	const cc_audio_cmd_t nan = { .type = CC_AUDIO_CMD_SET_PARAM, .param = CC_AUDIO_PARAM_MASTER_GAIN, .value = NAN };
+	cc_audio_engine_command(&e, &nan);
+	EXPECT(e.params[CC_AUDIO_PARAM_MASTER_GAIN] == 1.5f);
+	const cc_audio_cmd_t bad = { .type = CC_AUDIO_CMD_SET_PARAM, .param = 200, .value = 1.0f };
+	cc_audio_engine_command(&e, &bad); // must not write out of bounds
+
+	// Clipping is counted, and samples stay on the rails.
+	e.clipped_samples = 0;
+	for (int n = 0; n < CC_AUDIO_MAX_VOICES; n++) {
+		const cc_audio_cmd_t on = { .type = CC_AUDIO_CMD_NOTE_ON, .track = 3, .note = 60, .velocity = 127 };
+		cc_audio_engine_command(&e, &on);
+	}
+	cc_audio_engine_render_s16(&e, out, CC_AUDIO_BLOCK);
+	EXPECT(e.clipped_samples > 0);
+
+	// Meter.
+	cc_audio_meter_t m;
+	memset(&m, 0, sizeof m);
+	static int16_t full[CC_AUDIO_BLOCK * 2];
+	for (int i = 0; i < CC_AUDIO_BLOCK; i++) {
+		full[2 * i] = 16384;
+		full[2 * i + 1] = -16384;
+	}
+	cc_audio_measure(full, CC_AUDIO_BLOCK, &m);
+	EXPECT(fabsf(m.peak_l - 0.5f) < 1e-4f && fabsf(m.rms_r - 0.5f) < 1e-4f);
+}
+
+static void test_audio_zero_alloc(void)
+{
+	EXPECT(cc_audio_init());
+	EXPECT(cc_audio_start());
+	// Warm up once (first-touch of statics), then count.
+	cc_audio_host_process_block(0);
+	const unsigned long before = __atomic_load_n(&g_allocs, __ATOMIC_RELAXED);
+	cc_audio_meter_t m;
+	for (uint32_t b = 1; b <= 20000; b++) { // ~107 s of audio
+		if (b % 3 == 0)
+			cc_audio_note_on((uint8_t)(b & 7), (uint8_t)(36 + b % 48), (uint8_t)(1 + b % 127));
+		if (b % 97 == 0)
+			cc_audio_set_param(CC_AUDIO_PARAM_PREVIEW_WAVE, (float)(b % 4));
+		if (b % 1000 == 0) {
+			const cc_audio_cmd_t tone = { .type = CC_AUDIO_CMD_TEST_TONE, .value = (float)((b / 1000) & 1) };
+			cc_audio_send(&tone);
+		}
+		if (b % 5000 == 0)
+			cc_audio_panic();
+		cc_audio_host_process_block(b);
+		cc_audio_poll_meter(&m);
+	}
+	const unsigned long after = __atomic_load_n(&g_allocs, __ATOMIC_RELAXED);
+	EXPECT(after == before);
+	if (after != before)
+		fprintf(stderr, "  audio path made %lu heap calls\n", after - before);
+	EXPECT(m.blocks_rendered == 20000);
+	EXPECT(m.meter_dropped == 0);
+	cc_audio_stop();
+}
+
+// --- Input ------------------------------------------------------------------------------------
+static void test_input(void)
+{
+	cc_stick_t s = cc_stick_normalize(5000, 0, CC_LS_DEADZONE);
+	EXPECT(s.x == 0.0f && s.y == 0.0f);
+	s = cc_stick_normalize(32767, 0, CC_LS_DEADZONE);
+	EXPECT(fabsf(s.x - 1.0f) < 1e-4f);
+	s = cc_stick_normalize(-32768, -32768, CC_LS_DEADZONE);
+	EXPECT(s.x >= -1.0f && s.y >= -1.0f && s.x < -0.6f);
+
+	cc_pad_state_t pad;
+	memset(&pad, 0, sizeof pad);
+	cc_xinput_raw_t raw;
+	memset(&raw, 0, sizeof raw);
+	raw.buttons = 0x1000 | 0x0200; // A + RB
+	raw.right_trigger = 255;
+	cc_pad_apply_xinput(&pad, &raw, true);
+	EXPECT(pad.connected && pad.source == CC_PAD_SOURCE_XINPUT);
+	EXPECT(cc_pad_pressed(&pad, CC_BTN_A) && cc_pad_pressed(&pad, CC_BTN_RB) && cc_pad_held(&pad, CC_BTN_RT));
+	EXPECT(pad.rt == 1.0f);
+	cc_pad_apply_xinput(&pad, &raw, true);
+	EXPECT(!cc_pad_pressed(&pad, CC_BTN_A) && cc_pad_held(&pad, CC_BTN_A));
+	raw.buttons = 0;
+	cc_pad_apply_xinput(&pad, &raw, true);
+	EXPECT(pad.released & CC_BTN_A);
+	// D-pad auto-repeat: press, then repeats after the delay at the rate.
+	raw.buttons = 0x0008; // right
+	int repeats = 0;
+	for (int i = 0; i < CC_REPEAT_DELAY + 4 * CC_REPEAT_RATE - 1; i++) {
+		cc_pad_apply_xinput(&pad, &raw, true);
+		if (pad.repeat & CC_BTN_DPAD_RIGHT)
+			repeats++;
+	}
+	EXPECT(repeats == 1 + 4);
+	cc_pad_apply_xinput(&pad, &raw, false);
+	EXPECT(!pad.connected && pad.buttons == 0 && (pad.released & CC_BTN_DPAD_RIGHT));
+}
+
+// --- Theme and easing -------------------------------------------------------------------------
+static void test_theme(void)
+{
+	EXPECT(cc_ease_out(0.0f) == 0.0f && cc_ease_out(1.0f) == 1.0f && fabsf(cc_ease_out(0.5f) - 0.75f) < 1e-6f);
+	EXPECT(cc_ease_out_cubic(0.5f) > cc_ease_out(0.5f));
+	EXPECT(cc_ease_out(2.0f) == 1.0f && cc_ease_out(-1.0f) == 0.0f);
+
+	const cc_theme_t *light = cc_theme_palette(CC_THEME_LIGHT);
+	const cc_theme_t *dark = cc_theme_palette(CC_THEME_DARK);
+	EXPECT(cc_color_argb(light->accent_lime) == 0xFF7CC818u);
+	EXPECT(cc_color_argb(light->accent_cyan) == 0xFF2CD4E8u);
+	EXPECT(cc_color_argb(dark->accent_lime) == 0xFF8EFF1Au);
+	EXPECT(cc_color_argb(dark->accent_cyan) == 0xFF00F0FFu);
+	EXPECT(cc_color_argb(dark->accent_amber) == 0xFFFFA826u);
+	EXPECT(cc_color_argb(dark->glass_border) == 0xFF3A424Fu);
+	EXPECT((cc_color_argb(dark->glass_top) & 0xFFFFFFu) == 0x1E242Eu && fabsf(dark->glass_top.a - 0.82f) < 1e-6f);
+
+	cc_theme_init(CC_THEME_LIGHT);
+	EXPECT(cc_color_argb(cc_theme()->accent_lime) == 0xFF7CC818u);
+	cc_theme_toggle();
+	cc_theme_update(CC_THEME_FADE_SECONDS * 0.5f);
+	const uint32_t mid = cc_color_argb(cc_theme()->accent_lime);
+	EXPECT(mid != 0xFF7CC818u && mid != 0xFF8EFF1Au); // mid-fade: neither palette
+	cc_theme_update(CC_THEME_FADE_SECONDS);
+	EXPECT(cc_color_argb(cc_theme()->accent_lime) == 0xFF8EFF1Au);
+	EXPECT(cc_theme_blend() == 1.0f);
+	// Reversal mid-fade goes back smoothly without snapping.
+	cc_theme_toggle();
+	cc_theme_update(CC_THEME_FADE_SECONDS * 0.25f);
+	EXPECT(cc_theme_blend() > 0.7f && cc_theme_blend() < 0.8f);
+}
+
+// --- UI smoke: a full blades frame tessellates within budget in both themes -----------------
+static void test_blades_frame(void)
+{
+	static cc_ui_t ui;
+	cc_theme_init(CC_THEME_LIGHT);
+	cc_blades_init(&ui);
+	EXPECT(ui.current == CC_BLADE_SEQUENCER);
+	cc_pad_state_t pad;
+	memset(&pad, 0, sizeof pad);
+	cc_xinput_raw_t raw;
+	memset(&raw, 0, sizeof raw);
+	raw.buttons = 0x0200; // RB
+	cc_pad_apply_xinput(&pad, &raw, true);
+	cc_blades_input(&ui, &pad);
+	EXPECT(ui.current == CC_BLADE_DRUM_SYNTHS && ui.slide_t == 0.0f);
+	cc_blades_update(&ui, 1.0f, NULL);
+	EXPECT(ui.slide_t == 1.0f);
+	raw.buttons = 0x0100; // LB
+	cc_pad_apply_xinput(&pad, &raw, true);
+	cc_blades_input(&ui, &pad);
+	EXPECT(ui.current == CC_BLADE_SEQUENCER);
+	for (int theme = 0; theme < 2; theme++) {
+		cc_theme_init(theme ? CC_THEME_DARK : CC_THEME_LIGHT);
+		for (int b = 0; b < CC_BLADE_COUNT; b++) {
+			ui.current = (cc_blade_id_t)b;
+			ui.slide_t = 0.5f;
+			cc_r_begin_frame(CC_SCREEN_W, CC_SCREEN_H);
+			cc_blades_draw(&ui);
+			cc_r_end_frame();
+			const cc_r_stats_t *st = cc_r_stats();
+			EXPECT(st->overflows == 0);
+			EXPECT(st->vertices > 1000 && st->vertices < CC_R_MAX_VERTICES);
+			EXPECT(st->text_draws > 20);
+		}
+	}
+	// Exit chord.
+	raw.buttons = 0x0020 | 0x0010;
+	cc_pad_apply_xinput(&pad, &raw, true);
+	EXPECT(cc_blades_input(&ui, &pad));
+}
+
+int main(void)
+{
+	RUN(test_endian);
+	RUN(test_spsc);
+	RUN(test_pools);
+	RUN(test_audio_engine);
+	RUN(test_audio_zero_alloc);
+	RUN(test_input);
+	RUN(test_theme);
+	RUN(test_blades_frame);
+	fprintf(stderr, "\n%d checks passed, %d failed\n", g_passed, g_failed);
+	return g_failed ? 1 : 0;
+}

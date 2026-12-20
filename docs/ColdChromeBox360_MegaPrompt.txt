@@ -1,0 +1,171 @@
+# ==============================================================================
+# CLAUDE MEGA PROMPT: COLDCHROMEBOX 360 (.XEX HOMEBREW GROOVEBOX & MEDIA VAULT)
+# ==============================================================================
+
+## 0. VIRTUAL DEV TEAM / SUBAGENT ORCHESTRATION INSTRUCTIONS
+To build ColdChromeBox360 to studio-grade quality without cutting corners, you (Lead Architect) are instructed to spawn and coordinate specialized subagents as a virtual dev team. Assign clear ownership, file boundaries, and interface contracts before merging code:
+
+1. **Subagent: Lead Systems & Toolchain Architect (`sys_arch`)**
+   - Owns `Makefile`, `xsdk` (`powerpc-xsdk-elf`, GCC 15, `elf2xex.py`) build pipeline, big-endian safety macros (`__builtin_bswap16/32/64`), fixed GDDR3 memory pools, CPU thread pinning (Core 0 UI, Core 1 Audio DSP, Core 2 Background Disc Ripper), and logging to `game:\coldchromebox360.log`.
+2. **Subagent: Audio DSP & Synthesis Engineer (`dsp_audio`)**
+   - Owns Core 1 real-time 48 kHz / 16-bit stereo audio thread, lock-free SPSC ring buffer, zero-allocation inner loops, TR-808 & TR-909 DSP clones, 6-voice Polyphonic Keyboard Synth (VA + FM E-Piano/Rhodes), Expansive Monophonic Bass Synth (Sub + 24 dB/oct TB-303 Acid Ladder Filter + Glide/Accent), Lead/Arpeggiator Synth, Per-Channel Inserts, and Master Vibe FX Racks (Lo-Fi Tape, Cold Sterile House, Warm Analog / Pumping French House sidechain).
+3. **Subagent: Music Theory & Sequencer Brain Engineer (`seq_theory`)**
+   - Owns 960 PPQN high-resolution clock, Classic Groove & Swing Engine (Roger Linn MPC3000 50%-75% even-16th delay presets: 54%, 58%, 62%, 66%-71%, SP-1200 crunch, J Dilla drunk groove with per-track micro-offsets & correlated drift, Reverse/Pushed swing <50%), 64-bit PRNG seed-based algorithmic music theory engine (scales/modes, chord qualities, voice leading, linked basslines, Genre Profiles, real-time Energy Slider 0-100%, Seed Lock & Reroll), 8x16 (expandable to 64-step) Pattern Engine, 64-step Undo/Redo command history ring buffer, and Song Chain Arranger.
+4. **Subagent: Storage, Crate Digger & Archival Ripper Engineer (`storage_crate`)**
+   - Owns recursive subfolder scanner (configurable max depth + pinned custom paths via File Browser, skipping `$SystemUpdate`/`Cache`/`SystemAux`, cached to `game:\crate_index.bin`), Xbox 360 (`.xex` / GOD STFS-SVOD) & OG Xbox (Aurora `default.xbe`) game audio extraction (`.xwb` XACT Wave Banks, `.wav`, Xbox ADPCM, stretch XMA/XMA2), Time Stretch & Chop Lab (transient/16th-note slicing, pitch-locked granular stretching), Core 2 multithreaded Background Disc Ripper (internal `Dvd:\` + modular external USB SCSI-MMC `optical_backend` + PermaLAN relay), CD/DVD/Game ripping (Audio CDs `.cda` -> WAV/FLAC/MP3, DVDs `VIDEO_TS`/`.vob`/`.iso`, Xbox 360 & OG Xbox discs), `.x360g` / `.x360gb` project serializer (big-endian with `X36G` magic header + CRC32), and offline Master & 8-Track Stem `.wav` exporter (little-endian DAW-compatible).
+5. **Subagent: Blades UI, Theme & Animation Engineer (`ui_blades`)**
+   - Owns Xenos GPU 720p (1280x720) @ 60 FPS renderer, 2005 Xbox 360 "Blades" Dashboard + Windows Vista / Games for Windows Live crystal-glass UI, smooth cubic-out easing (`t * (2 - t)`) curved vertical blade transitions, **DUAL THEME SYSTEM (Light Vista Crystal Glass + Alternate Dark Chrome/Obsidian Glass Theme)** toggleable live with smooth color crossfade, 3D Reactive Spectrum Visualizer, Select/Back Guide Quick-Actions overlay (Undo/Redo with step-flash animation, Copy/Paste Pattern, Quick Save, Reset Track, Panic, and Live Background Extraction Card), persistent top-right Notification Toast (`Media Extraction in Progress • [BACK / SELECT] to View Progress`), Start-Menu Media Vault Launcher (`CDs`, `DVDs`, `GAMES`, `HOMEBREW`), and Movie Player with Analog Trigger-Reverse & IN/OUT Audio/Video Chopping.
+6. **Subagent: Input, Peripherals & Networking Engineer (`io_net`)**
+   - Owns unified `cc_pad_state_t` gamepad abstraction (native Xbox 360 XInput + wired HID/GIP descriptor maps for DualShock 4, DualSense, Xbox One, Xbox Series X|S, Brook/Mayflash adapters, and PermaLAN UDP bridge), USB HID Boot Protocol Keyboard & Mouse driver (ASDF piano keys, Space play/stop, R reroll, Ctrl+S save, typing names/tags, Vista-glass mouse pointer for clicking/dragging steps, waveform handles, and dials), PermaLAN MIDI-over-UDP & Clock Sync (`midi_udp.c`), and `curl-xenon` HTTPS clients for both the **Stealth-Safe Community Tab** (browse, audition, upload, One-Click Remix `.x360g` beats, producer profiles) and the **Metadata/Cover Art Scraper** (GameTDB, TheGamesDB, Discogs, MusicBrainz/Cover Art Archive, TMDB, Wikipedia REST API, with full manual override & local `cover.jpg` + `meta.json` caching).
+
+---
+
+## 1. TECHNICAL ARCHITECTURE & HARDWARE CONSTRAINTS
+- **Project Name:** ColdChromeBox360 (`coldchromebox360.xex`)
+- **Platform:** Modded Xbox 360 (RGH/JTAG) & Xenia Canary emulator.
+- **CPU:** 3.2 GHz triple-core PowerPC Xenon (6 hardware threads), VMX-128 vector units.
+  - Core 0, Thread 0: Main loop, Xenos GPU 720p rendering, input polling, UI state & animations.
+  - Core 1, Thread 2: Dedicated Real-Time DSP Audio Thread (48 kHz / 16-bit stereo PCM, double-buffered via `xsdk_audio_*`, zero heap allocations in inner loops).
+  - Core 2, Thread 4: Low-priority Background Disc Ripper & Metadata Scraper worker (never blocks audio or UI).
+- **Memory:** 512 MB unified GDDR3 RAM. Use fixed memory pools and lock-free SPSC ring buffers.
+- **SDK / Toolchain:** Open-source `xenosworks/xsdk` (`powerpc-xsdk-elf`, GCC 15, `tools/elf2xex.py`) + `curl-xenon` (libcurl + Mbed TLS). No leaked Microsoft XDK dependencies.
+- **Endianness (CRITICAL):** Xbox 360 PowerPC is **BIG-ENDIAN**. Explicitly byte-swap every little-endian header/payload (RIFF WAV, XWB, Xbox ADPCM, STFS/GDF, `.x360g` exports, network packets) using `__builtin_bswap16` / `__builtin_bswap32` / `__builtin_bswap64`.
+- **Logging:** Write runtime diagnostics to `game:\coldchromebox360.log`.
+
+---
+
+## 2. VISUAL THEME SYSTEM (DUAL LIGHT & DARK MODES)
+Implement a hot-swappable theme engine in `src/ui/theme.c` (accessible via the Quick Menu or Settings) with smooth interpolated crossfade:
+1. **Light Theme (Default): "Vista Crystal Chrome"**
+   - Authentic 2005 Xbox 360 Blades Dashboard + Windows Vista / Games for Windows Live crystal-glass look.
+   - Bright brushed silver/chrome frames, translucent frosted white-blue glass panels, glowing lime-green (`#7CC818`) and cyan (`#2CD4E8`) step indicators, crisp dark slate typography.
+2. **Dark Theme (Alternate): "Obsidian Chrome / Studio Night"**
+   - Sleek dark-mode studio workstation matching the exact same Blades + crystal-glass geometry and specular reflections.
+   - Deep charcoal/obsidian tinted smoked glass panels (`#14181F`–`#1E242E` @ 82% alpha), brushed gunmetal chrome bevels (`#3A424F` with crisp top specular highlights), neon lime-green (`#8EFF1A`), electric cyan (`#00F0FF`), and warm amber (`#FFA826`) active LED indicators optimized for dim studio sessions.
+
+---
+
+## 3. COMPLETE UI & BLADE STRUCTURE (720p @ 60 FPS)
+
+### Main Groovebox Blades (Switch via `LB` / `RB`, curved vertical tabs on left)
+1. **SONG PLAYER (`ui_concepts/03_SONG_PLAYER_RIPPER_BLADE.png`)**
+   - 3D Reactive Spectrum Visualizer (glowing frequency bars, orbital oscilloscope rings, beat-reactive glow).
+   - `.wav` / `.mp3` song player with playback speed and pitch-lock controls.
+   - Audio CD / DVD Ripper interface (`Dvd:\` internal + external USB SCSI-MMC backend) to rip directly to `Hdd1:\Samples\Ripped\` or `Usb0:\`.
+   - Time Stretch & Chop Lab: transient & 16th-note grid chopping, visual waveform editor, pitch-locked granular time-stretching, slice-to-track assignment.
+2. **SEQUENCER (`ui_concepts/01_SEQUENCER_BLADE.png`)**
+   - 8 tracks (`01: KICK`, `02: SNARE`, `03: CLAP`, `04: CH.HAT`, `05: OH.HAT`, `06: BASS`, `07: CHORD`, `08: LEAD`) × 16 steps (expandable to 64 steps / 4 pages).
+   - Hold `A` + Left Stick Up/Down for per-step velocity/pitch.
+   - Top bar: BPM, Swing Profile, Genre, 64-bit Seed Hash, Energy %, Pattern Bank, Master Stereo VU meter.
+   - Bottom strip: Live analog-stick rotary macro dials (Left Stick: Filter Cutoff/Resonance; Right Stick: Delay Mix/Sidechain Pump).
+   - D-Pad moves cursor; `X` rerolls seed; `Y` jumps to Crate Digger; `LT`/`RT` trigger live mutes/stutter/fills.
+3. **DRUM SYNTHS & SYNTH RACK (`ui_concepts/04_DRUM_SYNTHS_BLADE.png`, `06_SYNTH_RACK_BLADE_v1.png`)**
+   - **TR-808 DSP Clone:** Bridged-T self-oscillating kick, dual-tone filtered noise snare, 6-osc metallic hats/cowbell.
+   - **TR-909 DSP Clone:** Pitch-env FM triangle click kick + overdrive, multi-burst noise clap/snare, hybrid metallic cymbals/hats.
+   - **Polyphonic Keyboard Synth:** 6-voice VA + FM Electric Piano/Rhodes mode, dual detuned oscillators (Saw/Square/Tri/Sine/Super-Saw), stereo unison, chorus, ADSR amp/filter envelopes.
+   - **Expansive Monophonic Bass Synth:** Sub-oscillator (-1/-2 oct), FM growl/drive, 24 dB/oct resonant ladder filter (TB-303 acid), glide/portamento, velocity accent.
+   - **Lead / Arpeggiator Synth:** Clock-synced arp (Up, Down, Up/Down, Random) locked to 960 PPQN swing + LFO vibrato.
+   - Kit Switcher per track (`808`, `909`, `Hybrid`, `Synth`, `User WAV`).
+4. **CRATE DIGGER (`ui_concepts/02_CRATE_DIGGER_BLADE.png`)**
+   - Full recursive directory crawler across `Hdd1:\`, `Usb0:\`, `Usb1:\`, `Usb2:\`, `Dvd:\` (configurable max depth, default 4–5 levels) so folder names never matter.
+   - Identifies **Xbox 360** (`default.xex` & GOD STFS/SVOD `Data0000`), **OG Xbox** (`default.xbe` / Aurora), and standalone audio files.
+   - Skips system/cache folders (`$SystemUpdate`, `Cache`, `SystemAux`), caches index to `game:\crate_index.bin`.
+   - Manual **Custom Path File Browser** to pin exact folders; toggle between *Auto-Scan All Drives* and *Pinned Folders Only*.
+   - Parses `.xwb` (XACT Wave Banks), `.wav`, and **Xbox ADPCM** (stretch: XMA/XMA2).
+   - Preview (`A`), trim/slice waveform with start/end/pitch/loop controls, assign directly to any track (`X`).
+5. **ARRANGER (`ui_concepts/05_ARRANGER_BLADE.png`)**
+   - Pattern Banks (A1–A16, B1–B16) + horizontal Song Chain Timeline (Bars 001–128+).
+   - Per-block track mutes, filter sweeps, and Energy Slider automation ramps.
+   - **Project Saver (`.x360g` & `.x360gb`):** Device picker (`Hdd1:\`, `Usb0:\`, `Usb1:\`, `Usb2:\`, `game:\`). Big-endian binary with magic `X36G`, version, CRC32 checksum. `.x360g` = tiny metadata/seed; `.x360gb` = self-contained bundle with sliced WAV samples.
+   - **Offline Bounce Engine:** Full-speed deterministic render to little-endian DAW-compatible **48 kHz / 16-bit (or 24-bit) stereo `.wav`** for both **Master Mix** and **Individual 8-Track Stems**.
+6. **COMMUNITY (`ui_concepts/07_COMMUNITY_BLADE_v1.png`, `10_COMMUNITY_BLADE_v2.png`)**
+   - Built on `curl-xenon` (HTTPS REST API) — safe on RGH LAN/Wi-Fi, stealth servers (Proto/Cipher), and Xenia Canary without risking Xbox Live KVs.
+   - Browse & filter by Genre, BPM, Seed; instant audition (tiny `.x360g` files); One-Click Remix (`X`); Upload Project (`Y`); Producer Profiles & Online Heartbeat.
+
+### Secondary Start-Menu Layer: Media Vault Launcher (`ui_concepts/12_MEDIA_VAULT_LAUNCHER_BLADE.png`)
+Press **Start** (or select from menu) to slide into a separate 4-blade archival launcher:
+1. **CDs:** Ripped music albums, cover art, tracklists, one-button *Send Track to Sampler*.
+2. **DVDs:** Ripped movies/concerts, poster art, launches **Trigger-Reverse Movie Sampler Player** (`LT` analog variable-speed reverse scrub, `RT` forward scrub, D-Pad frame-step, `X` IN marker, `Y` OUT marker, `A` bounce audio slice straight to sampler + optional video loop for visualizer).
+3. **GAMES:** Installed & ripped Xbox 360 (`.xex`/GOD) and OG Xbox (`.xbe`) titles — launch title (`A`) OR send audio straight to Crate Digger (`X`).
+4. **HOMEBREW:** Quick launcher for other `.xex` homebrew apps.
+- **Automated Metadata & Cover Art Scraper:** `curl-xenon` downloads and caches `cover.jpg` + `meta.json` locally using **GameTDB / TheGamesDB** (games), **Discogs / MusicBrainz Cover Art Archive** (CDs), and **TMDB + Wikipedia REST API** (movies/DVDs). Full manual override for title, artist, year, notes, and custom `.jpg`/`.png` artwork.
+
+### Select / Back Quick-Actions Guide Overlay (`ui_concepts/08_QUICK_MENU_UNDO_REDO_v1.png`, `09_QUICK_MENU_UNDO_REDO_v2.png`, `11_BACKGROUND_EXTRACTION_TOAST_AND_QUICK_MENU.png`)
+- Translucent Vista-glass curved Guide pop-out menu (dimmed background, smooth cubic-out slide-in, subtle click SFX).
+- **64-step Undo / Redo** command stack with flashing visual step feedback on the sequencer/arranger when undone/redone.
+- Items: `Undo`, `Redo`, `Copy/Paste Pattern`, `Quick Save (.x360g)`, `Reset Track`, `Panic (Stop All Audio)`, `Toggle Light/Dark Theme`.
+- **Live Background Extraction Card:** Shows active rip title, disc type, glowing progress bar, %, MB/s speed, ETA, destination path, `Pause` (`X`), and `Cancel` (`Y`).
+- **Persistent Notification Toast:** While a rip runs in the background, docks cleanly in the top-right corner reading: `Media Extraction in Progress • [BACK / SELECT] to View Progress` with an animated lime-green progress shimmer.
+
+---
+
+## 4. GENERATIVE MUSIC THEORY & VIBE FX
+- **64-bit PRNG Seed:** Billions of reproducible song seeds.
+- **Theory Core:** Scales/modes (Major, Minor, Dorian, Phrygian, Lydian, Pentatonic), chord extensions (maj7, m7, dom7, m9, sus4), smooth voice leading, linked kick-synced basslines.
+- **Genre Profiles:** French House / Filter Disco (122-126 BPM, 909, MPC 56%, sidechain pump), Lo-Fi Hip-Hop (72-88 BPM, 808/dusty, Dilla/MPC 62%, jazz extensions), Cold Sterile Minimal House (124-128 BPM, tight linear/51%, crisp 909 hats), Trap / Southern 808 (135-145 BPM, pitched 808 slides, hi-hat rolls).
+- **Energy Slider (0-100%):** Dynamically morphs rhythmic density and fills in real time.
+- **Per-Channel & Master Vibe FX:** Lo-Fi Tape (sample-rate reducer, soft-clip, wow/flutter), Cold Sterile House (surgical EQ, tight gate, ping-pong delay), Warm Analog / Pumping French House (Track 1 kick-triggered sidechain ducking, resonant master LP filter, tube warmth).
+
+---
+
+## 5. INPUTS & PERIPHERALS
+- **Unified Pad Struct (`cc_pad_state_t`):** Native Xbox 360 XInput + HID/GIP descriptor maps for wired DualShock 4, DualSense, Xbox One, Xbox Series X|S, Brook/Mayflash adapters, and PermaLAN UDP bridge.
+- **USB Keyboard & Mouse (`input_hid`):** HID Boot Protocol (ASDF/WETYU piano keys, Space play/stop, R reroll, Ctrl+S save, text input for projects/tags/overrides, smooth glass mouse cursor for clicking/dragging steps, waveform handles, and dials).
+- **PermaLAN MIDI-over-UDP (`midi_udp.c`):** Sub-millisecond LAN note input & clock sync with studio DAWs.
+
+---
+
+## 6. REPOSITORY STRUCTURE
+```
+/coldchromebox360
+├── Makefile
+├── src/
+│   ├── main.c
+│   ├── audio/
+│   │   ├── audio_thread.c      # Core 1 48kHz DSP thread, lock-free SPSC ring buffer
+│   │   ├── dsp_808.c           # TR-808 synthesis
+│   │   ├── dsp_909.c           # TR-909 synthesis
+│   │   ├── synth_poly_keys.c   # 6-voice VA + FM E-Piano
+│   │   ├── synth_mono_bass.c   # Sub + 24dB Acid Ladder + Glide
+│   │   ├── synth_lead_arp.c    # Lead + PPQN-synced Arpeggiator
+│   │   ├── sampler.c           # Big-endian WAV/XWB/ADPCM + Time Stretch & Chop Lab
+│   │   └── fx_vibe.c           # Inserts, Sidechain, Tape, Sterile, French House
+│   ├── sequencer/
+│   │   ├── clock.c             # 960 PPQN, MPC3000/SP-1200/Dilla/Pushed swing
+│   │   ├── theory.c            # 64-bit seed, scales, voice leading, basslines, Energy
+│   │   ├── pattern.c           # 8-track patterns & Song Chain Arranger
+│   │   └── history.c           # 64-step Undo/Redo command ring buffer
+│   ├── storage/
+│   │   ├── file_browser.c      # Recursive scanner + pinned custom paths
+│   │   ├── crate_digger.c      # X360 (.xex/GOD) & OG Xbox (.xbe) audio extractor
+│   │   ├── disc_ripper.c       # Core 2 background ripper (CD/DVD/Games + SCSI-MMC)
+│   │   ├── movie_player.c      # Analog trigger-reverse & IN/OUT audio/video chopper
+│   │   └── project.c           # .x360g/.x360gb saver + offline Master/Stem WAV bounce
+│   ├── ui/
+│   │   ├── theme.c             # Dual Theme engine (Light Vista Crystal + Dark Obsidian Chrome)
+│   │   ├── blades.c            # 6 main blades + easing animations
+│   │   ├── quick_menu.c        # Select/Back Guide overlay + extraction progress card + toasts
+│   │   ├── media_vault.c       # Start-Menu 4-blade launcher (CDs/DVDs/Games/Homebrew)
+│   │   ├── visualizer.c        # 3D reactive spectrum & orbital oscilloscope
+│   │   └── renderer.c          # Xenos GPU 2D/texture/glass shader helpers
+│   ├── input/
+│   │   ├── controllers.c       # Unified cc_pad_state_t (XInput + DS4/DualSense/XB1/Series)
+│   │   └── kb_mouse.c          # USB HID Boot Keyboard & Mouse + cursor
+│   └── net/
+│       ├── community.c         # curl-xenon HTTPS seed/project sharing API
+│       ├── metadata_scraper.c  # GameTDB/TheGamesDB/Discogs/MusicBrainz/TMDB/Wikipedia
+│       └── midi_udp.c          # PermaLAN MIDI-over-UDP & clock sync
+└── ui_concepts/                # Reference renders packaged in this zip
+```
+
+---
+
+## 7. IMPLEMENTATION MILESTONES
+- **Phase 1:** Toolchain (`xsdk`), big-endian macros, logging, Core 1 48 kHz audio thread + ring buffer, XInput + basic 720p Dual-Theme renderer.
+- **Phase 2:** 960 PPQN Roger Linn swing clock, 808/909 DSP, Poly Keys, Acid Bass, Lead/Arp, 8x16 Sequencer.
+- **Phase 3:** 64-bit Theory Seed Engine, Genre Profiles, Energy Slider, Vibe FX Racks, 64-step Undo/Redo + Select Guide Quick Menu.
+- **Phase 4:** Crate Digger recursive scanner (`.xex`/GOD/`.xbe`/`.xwb`/ADPCM), Time Stretch & Chop Lab, Custom File Browser.
+- **Phase 5:** Core 2 Background Disc Ripper (CD/DVD/Games + SCSI-MMC), Extraction Toast, Start-Menu Media Vault Launcher, Trigger-Reverse Movie Sampler Player, Metadata Scraper.
+- **Phase 6:** Song Chain Arranger, `.x360g`/`.x360gb` saver, offline Master/Stem `.wav` bounce, USB KB/Mouse & modern controller mappers, PermaLAN MIDI-over-UDP, `curl-xenon` Community Tab.
+
+Begin by initializing the repository structure, spawning your specialized subagents, and writing Phase 1 production-grade C code.
