@@ -23,7 +23,8 @@ enum {
 
 // --- CPU staging batch (platform independent) ---------------------------------------------------
 
-static cc_vertex_t g_batch[CC_R_MAX_VERTICES];
+static cc_vertex_t g_batch[CC_R_BATCH_VERTICES];
+CC_STATIC_ASSERT(CC_R_BATCH_VERTICES % 3 == 0 && CC_R_BATCH_VERTICES <= 65535, "whole triangles, one xsdk_gpu_draw");
 static uint32_t g_batch_count;    // vertices waiting for the next flush
 static uint32_t g_frame_vertices; // vertices already flushed this frame
 static uint32_t g_width = CC_SCREEN_W;
@@ -39,11 +40,27 @@ static uint32_t g_clip_depth;
 // Atlas texel centre of the white block (what untextured geometry samples).
 static float g_white_u, g_white_v;
 
+// Active recording (cc_r_record_begin), or NULL.
+static cc_r_recording_t *g_rec;
+
 static void backend_flush(const cc_vertex_t *vertices, uint32_t count);
 static void backend_scissor(const float clip[4]);
 
 static inline void emit(float x, float y, float u, float v, cc_color_t c)
 {
+	if (g_rec) {
+		// reserve() has checked the room.
+		cc_vertex_t *rv = &g_rec->vertices[g_rec->count++];
+		rv->x = x;
+		rv->y = y;
+		rv->u = u;
+		rv->v = v;
+		rv->r = c.r;
+		rv->g = c.g;
+		rv->b = c.b;
+		rv->a = c.a;
+		return;
+	}
 	if (!g_identity) {
 		const float w = g_m[6] * x + g_m[7] * y + g_m[8];
 		const float iw = w > 1e-4f ? 1.0f / w : 1e4f;
@@ -71,7 +88,18 @@ static inline void emit_w(float x, float y, cc_color_t c)
 
 static bool reserve(uint32_t vertices)
 {
-	if (g_batch_count + vertices > CC_R_MAX_VERTICES)
+	if (g_rec) {
+		if (!g_rec->valid || g_rec->count + vertices > g_rec->capacity) {
+			g_rec->valid = false;
+			return false;
+		}
+		return true;
+	}
+	if (vertices > CC_R_BATCH_VERTICES) {
+		g_stats.overflows++; // one primitive bigger than a draw: callers keep under this
+		return false;
+	}
+	if (g_batch_count + vertices > CC_R_BATCH_VERTICES)
 		cc_r_flush();
 	if (g_frame_vertices + g_batch_count + vertices > CC_R_MAX_VERTICES) {
 		g_stats.overflows++;
@@ -115,6 +143,65 @@ static void frame_reset(void)
 	const cc_atlas_rect_t w = cc_atlas_sprite(CC_SPRITE_WHITE);
 	g_white_u = ((float)w.x + (float)w.w * 0.5f) / CC_ATLAS_W;
 	g_white_v = ((float)w.y + (float)w.h * 0.5f) / CC_ATLAS_H;
+}
+
+// --- Recordings ------------------------------------------------------------------------------------
+
+void cc_r_record_begin(cc_r_recording_t *rec)
+{
+	rec->count = 0;
+	rec->valid = rec->vertices != NULL && rec->capacity > 0;
+	g_rec = rec;
+}
+
+void cc_r_record_end(void)
+{
+	g_rec = NULL;
+}
+
+void cc_r_replay(const cc_r_recording_t *rec, float dx, float dy)
+{
+	if (!rec->valid || rec->count == 0 || g_rec)
+		return;
+	// In pieces no larger than the batch, so a recording always fits whole triangles.
+	for (uint32_t done = 0; done < rec->count;) {
+		uint32_t n = rec->count - done;
+		if (n > CC_R_BATCH_VERTICES)
+			n = CC_R_BATCH_VERTICES;
+		if (!reserve(n))
+			return;
+		const cc_vertex_t *v = rec->vertices + done;
+		// An affine layer (no layer, the blade slides, the Quick Menu's zoom) folds the offset into
+		// its constants: per vertex, two multiply-adds per axis and no divide.
+		const bool affine = g_m[6] == 0.0f && g_m[7] == 0.0f && g_m[8] == 1.0f;
+		if (affine) {
+			const float kx = 2.0f / (float)CC_SCREEN_W, ky = 2.0f / (float)CC_SCREEN_H;
+			// x' = m0 (x + dx) + m1 (y + dy) + m2, then NDC with D3D9 pixel centres (emit()).
+			const float ax = g_m[0] * kx, bxy = g_m[1] * kx;
+			const float cx = (g_m[0] * dx + g_m[1] * dy + g_m[2] - 0.5f) * kx - 1.0f;
+			const float ay = g_m[4] * ky, byx = g_m[3] * ky;
+			const float cy = 1.0f - (g_m[3] * dx + g_m[4] * dy + g_m[5] - 0.5f) * ky;
+			const float alpha = g_alpha;
+			cc_vertex_t *o = &g_batch[g_batch_count];
+			for (uint32_t i = 0; i < n; i++) {
+				o[i].x = v[i].x * ax + v[i].y * bxy + cx;
+				o[i].y = cy - v[i].x * byx - v[i].y * ay;
+				o[i].u = v[i].u;
+				o[i].v = v[i].v;
+				o[i].r = v[i].r;
+				o[i].g = v[i].g;
+				o[i].b = v[i].b;
+				o[i].a = v[i].a * alpha;
+			}
+			g_batch_count += n;
+		} else {
+			for (uint32_t i = 0; i < n; i++) {
+				const cc_color_t c = { v[i].r, v[i].g, v[i].b, v[i].a };
+				emit(v[i].x + dx, v[i].y + dy, v[i].u, v[i].v, c);
+			}
+		}
+		done += n;
+	}
 }
 
 // --- Layer transform --------------------------------------------------------------------------------
@@ -458,13 +545,67 @@ void cc_r_poly(const float *xy, uint32_t n, const cc_grad_t *g, float ax0, float
 }
 
 // Segments for an arc of radius r: chord error under ~0.3 px (below what the 1 px feather shows).
+// The angular step 2 acos(1 - 0.3 / r) depends on r alone, and a frame asks for the same few radii
+// thousands of times (every step pad's five rounded rects), so it is memoised: acosf is a libm call
+// of ~100 cycles on Xenon, and this sits on the hottest path of the Sequencer page.
+static float arc_step(float r)
+{
+	enum { STEP_CACHE = 64 };
+	static float key[STEP_CACHE], val[STEP_CACHE];
+	uint32_t bits;
+	memcpy(&bits, &r, sizeof bits);
+	const uint32_t slot = (bits ^ bits >> 11 ^ bits >> 19) & (STEP_CACHE - 1);
+	if (key[slot] == r && val[slot] > 0.0f)
+		return val[slot];
+	const float step = 2.0f * acosf(1.0f - 0.3f / r);
+	key[slot] = r;
+	val[slot] = step;
+	return step;
+}
+
 static uint32_t arc_segments(float r, float sweep)
 {
-	if (r <= 0.6f)
+	if (!(r > 0.6f)) // also NaN
 		return 1;
-	const float step = 2.0f * acosf(1.0f - 0.3f / r);
-	uint32_t n = (uint32_t)ceilf(sweep / step);
-	return n < 2 ? 2 : n > 32 ? 32 : n;
+	const float q = sweep / arc_step(r);
+	if (!(q < 32.0f)) // also NaN / inf
+		return 32;
+	uint32_t n = (uint32_t)ceilf(q);
+	return n < 2 ? 2 : n;
+}
+
+// cos / sin of s / n * (pi / 2) for every quarter-circle subdivision n = 1..32 (rounded-rect corners
+// start at multiples of pi / 2, so each corner is this table with its signs and axes swapped). Built
+// once; replaces two libm calls a corner point.
+enum { QUARTER_MAX = 32 };
+static float g_quarter_cs[QUARTER_MAX + 1][QUARTER_MAX + 1][2];
+static bool g_quarter_ready;
+
+static void quarter_table_build(void)
+{
+	for (uint32_t n = 1; n <= QUARTER_MAX; n++)
+		for (uint32_t i = 0; i <= n; i++) {
+			const double a = (double)i / (double)n * (0.5 * 3.14159265358979323846);
+			g_quarter_cs[n][i][0] = (float)cos(a);
+			g_quarter_cs[n][i][1] = (float)sin(a);
+		}
+	g_quarter_ready = true;
+}
+
+// n + 1 points of cos / sin from a0 in n equal steps to a1, by rotation (one cos and sin a call, in
+// double so 512 steps stay exact to float precision).
+static void sincos_steps(float a0, float a1, uint32_t n, float *cs, float *sn)
+{
+	const double d = n ? ((double)a1 - (double)a0) / (double)n : 0.0;
+	const double cd = cos(d), sd = sin(d);
+	double c = cos((double)a0), si = sin((double)a0);
+	for (uint32_t i = 0; i <= n; i++) {
+		cs[i] = (float)c;
+		sn[i] = (float)si;
+		const double nc = c * cd - si * sd;
+		si = si * cd + c * sd;
+		c = nc;
+	}
 }
 
 // Rounded-rect outline, clockwise on screen from the top-left corner, with analytic normals.
@@ -476,7 +617,6 @@ static uint32_t rrect_path(float x, float y, float w, float h, const float radii
 		r[i] = radii[i] < 0.0f ? 0.0f : radii[i] > maxr ? maxr : radii[i];
 	const float cx[4] = { x + r[0], x + w - r[1], x + w - r[2], x + r[3] };
 	const float cy[4] = { y + r[0], y + r[1], y + h - r[2], y + h - r[3] };
-	const float start[4] = { CC_PI, 1.5f * CC_PI, 0.0f, 0.5f * CC_PI };
 	const float sx[4] = { -1, 1, 1, -1 }, sy[4] = { -1, -1, 1, 1 };
 	uint32_t n = 0;
 	for (int c = 0; c < 4; c++) {
@@ -490,9 +630,13 @@ static uint32_t rrect_path(float x, float y, float w, float h, const float radii
 			continue;
 		}
 		const uint32_t seg = arc_segments(r[c], 0.5f * CC_PI);
+		if (!g_quarter_ready)
+			quarter_table_build();
 		for (uint32_t s = 0; s <= seg; s++) {
-			const float a = start[c] + (float)s / (float)seg * 0.5f * CC_PI;
-			const float ca = cosf(a), sa = sinf(a);
+			// Corner c runs from angle (c + 2) * pi / 2 (TL = pi, TR = 3pi/2, BR = 0, BL = pi/2).
+			const float qc = g_quarter_cs[seg][s][0], qs = g_quarter_cs[seg][s][1];
+			const float ca = c == 0 ? -qc : c == 1 ? qs : c == 2 ? qc : -qs;
+			const float sa = c == 0 ? -qs : c == 1 ? -qc : c == 2 ? qs : qc;
 			p[2 * n] = cx[c] + ca * r[c];
 			p[2 * n + 1] = cy[c] + sa * r[c];
 			nrm[2 * n] = ca;
@@ -505,8 +649,19 @@ static uint32_t rrect_path(float x, float y, float w, float h, const float radii
 
 static axis_t box_axis(const cc_grad_t *g, float x, float y, float w, float h, float angle_deg)
 {
-	const float a = angle_deg * (CC_PI / 180.0f);
-	const float dx = cosf(a), dy = sinf(a);
+	// 90 (top to bottom) and 0 (left to right) are nearly every call: exact, without libm.
+	float dx, dy;
+	if (angle_deg == 90.0f) {
+		dx = 0.0f;
+		dy = 1.0f;
+	} else if (angle_deg == 0.0f) {
+		dx = 1.0f;
+		dy = 0.0f;
+	} else {
+		const float a = angle_deg * (CC_PI / 180.0f);
+		dx = cosf(a);
+		dy = sinf(a);
+	}
 	const float e = fabsf(dx) * w * 0.5f + fabsf(dy) * h * 0.5f;
 	const float mx = x + w * 0.5f, my = y + h * 0.5f;
 	return make_axis(g, mx - dx * e, my - dy * e, mx + dx * e, my + dy * e);
@@ -582,6 +737,9 @@ static void band(const float *p, const float *nrm, uint32_t n, bool closed, floa
 	const uint32_t edges = closed ? n : n - 1;
 	if (!reserve(edges * 18))
 		return;
+	// Polylines, arcs and strokes are nearly always one colour: skip the 8 gradient lookups an edge.
+	const bool solid = a->g->n <= 1;
+	const cc_color_t solid_c = a->g->col[0];
 	for (uint32_t i = 0; i < edges; i++) {
 		const uint32_t j = (i + 1) % n;
 		const float px[2] = { p[2 * i], p[2 * j] }, py[2] = { p[2 * i + 1], p[2 * j + 1] };
@@ -593,7 +751,8 @@ static void band(const float *p, const float *nrm, uint32_t n, bool closed, floa
 			for (int l = 0; l < 4; l++) {
 				vx[k][l] = px[k] + nx[k] * ds[l];
 				vy[k][l] = py[k] + ny[k] * ds[l];
-				vc[k][l] = cc_color_alpha(axis_col(a, vx[k][l], vy[k][l]), (l == 0 || l == 3) ? 0.0f : fade);
+				vc[k][l] = cc_color_alpha(solid ? solid_c : axis_col(a, vx[k][l], vy[k][l]),
+					(l == 0 || l == 3) ? 0.0f : fade);
 			}
 		for (int l = 0; l < 3; l++) {
 			if (l == 1 && i1 <= i0)
@@ -633,9 +792,10 @@ static uint32_t circle_path(float cx, float cy, float rx, float ry, float *p, fl
 	const float r = rx > ry ? rx : ry;
 	uint32_t n = arc_segments(r, 2.0f * CC_PI) * 1;
 	n = n < 12 ? 12 : n > MAX_PATH ? MAX_PATH : n;
+	static float cs[MAX_PATH + 1], sn[MAX_PATH + 1];
+	sincos_steps(0.0f, 2.0f * CC_PI, n, cs, sn);
 	for (uint32_t i = 0; i < n; i++) {
-		const float a = (float)i / (float)n * 2.0f * CC_PI;
-		const float ca = cosf(a), sa = sinf(a);
+		const float ca = cs[i], sa = sn[i];
 		p[2 * i] = cx + ca * rx;
 		p[2 * i + 1] = cy + sa * ry;
 		// Ellipse normal, normalised.
@@ -678,9 +838,10 @@ void cc_r_disc(float cx, float cy, float radius, const cc_grad_t *radial)
 	const float inner_rim = radius > 1.0f ? (radius - 0.5f) / radius : 1.0f;
 	if (!reserve(n * 3 + nr * n * 6 + n * 6))
 		return;
+	static float cs[129], sn[129];
+	sincos_steps(0.0f, 2.0f * CC_PI, n, cs, sn);
 	for (uint32_t i = 0; i < n; i++) {
-		const float a0 = (float)i / (float)n * 2.0f * CC_PI, a1 = (float)(i + 1) / (float)n * 2.0f * CC_PI;
-		const float c0 = cosf(a0), s0 = sinf(a0), c1 = cosf(a1), s1 = sinf(a1);
+		const float c0 = cs[i], s0 = sn[i], c1 = cs[i + 1], s1 = sn[i + 1];
 		float prev = 0.0f;
 		for (uint32_t k = 0; k < nr; k++) {
 			float t = rr[k] < 1.0f ? rr[k] : inner_rim;
@@ -731,16 +892,17 @@ void cc_r_arc_g(float cx, float cy, float r_in, float r_out, float a0, float a1,
 	// Colour runs along the arc: a gradient axis can't express that, so draw per-segment solid
 	// colours by splitting into chunks.
 	const uint32_t chunks = (c0.r == c1.r && c0.g == c1.g && c0.b == c1.b && c0.a == c1.a) ? 1 : n - 1;
+	// The n points from a0 to a1 (chunk c spans points c and c + 1 when coloured per segment).
+	static float cs[MAX_PATH + 1], sn[MAX_PATH + 1];
+	sincos_steps(a0, a1, n - 1, cs, sn);
 	for (uint32_t c = 0; c < chunks; c++) {
-		const float b0 = a0 + (a1 - a0) * (float)c / (float)chunks;
-		const float b1 = a0 + (a1 - a0) * (float)(c + 1) / (float)chunks;
 		const uint32_t m = chunks == 1 ? n : 2;
 		for (uint32_t i = 0; i < m; i++) {
-			const float a = b0 + (b1 - b0) * (float)i / (float)(m - 1);
-			p[2 * i] = cx + cosf(a) * rm;
-			p[2 * i + 1] = cy + sinf(a) * rm;
-			nrm[2 * i] = cosf(a);
-			nrm[2 * i + 1] = sinf(a);
+			const uint32_t k = chunks == 1 ? i : c + i;
+			p[2 * i] = cx + cs[k] * rm;
+			p[2 * i + 1] = cy + sn[k] * rm;
+			nrm[2 * i] = cs[k];
+			nrm[2 * i + 1] = sn[k];
 		}
 		const cc_grad_t g = cc_grad_solid(cc_color_lerp(c0, c1, ((float)c + 0.5f) / (float)chunks));
 		const axis_t ax = make_axis(&g, 0, 0, 1, 0);
@@ -1092,11 +1254,13 @@ static void backend_flush(const cc_vertex_t *vertices, uint32_t count)
 {
 	volatile uint32_t *dst =
 		g_gpu_vertices + (g_region * REGION_BYTES + g_frame_vertices * VERTEX_BYTES) / sizeof(uint32_t);
-	const uint32_t words = count * VERTEX_BYTES / sizeof(uint32_t);
-	const uint32_t *src = (const uint32_t *)(const void *)vertices;
-	// Write-combined GPU memory takes aligned 32-bit volatile stores only (xsdk PITFALLS.md).
-	for (uint32_t i = 0; i < words; i++)
-		dst[i] = src[i];
+	// Write-combined GPU memory: never plain stores GCC may merge into unaligned 64-bit ones (xsdk
+	// PITFALLS.md). xsdk's memcpy keeps to the stores that memory takes and, from a source still in
+	// L2 (the batch is 512 KiB and was just written), copies at ~5.5 GB/s where a volatile 32-bit
+	// word loop managed ~0.5 GB/s (xsdk docs/HARDWARE.md, "Copies into write-combined and cached
+	// memory", "The SDK's memcpy, milestone 20"): 6 MB of vertices a frame is ~1.2 ms instead of ~12.
+	// Both ends are 32-byte aligned (64 KiB-aligned block, 32-byte vertices).
+	memcpy((void *)(uintptr_t)dst, vertices, (size_t)count * VERTEX_BYTES);
 	const uint32_t address = xsdk_gpu_address(dst);
 	xsdk_gpu_invalidate(address, count * VERTEX_BYTES);
 	// Every flush re-sets all state: xsdk_text_draw or a resolve may have changed any of it.

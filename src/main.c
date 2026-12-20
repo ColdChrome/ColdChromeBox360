@@ -4,9 +4,12 @@
 //   1. fixed memory pools (no heap use after this point on the hot paths)
 //   2. pin the main thread to Core 0 / hw thread 0 and run the self-checks
 //   3. xsdk logo, Xenos GPU, bitmap text, 2D renderer, 720p presentation
-//   4. Core 1 audio: rings, engine, xsdk audio client, feeder on hw thread 2
-//   5. XInput, theme engine, blades UI
-//   6. 60 FPS main loop paced by xsdk_present_begin (vblank), until Back + Start
+//   4. Core 1 audio rings and engine (no thread yet)
+//   5. XInput, theme engine, blades UI - which builds the song and primes the Core 1 song exchange
+//   6. xsdk audio client and the feeder on hw thread 2: it reads the exchange from its first block,
+//      so the exchange must be initialised before it starts (cc_song_exchange_init rewrites all
+//      three slots and the reader's index, which would race a running feeder)
+//   7. 60 FPS main loop paced by xsdk_present_begin (vblank), until Back + Start
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -36,7 +39,7 @@ enum {
 	// The Guide's first opening held a frame up 2.7 s (xsdk docs/HARDWARE.md, milestone 37).
 	BEGIN_TIMEOUT_MS = 5000,
 	CLEAR_ARGB = 0xFF101418,
-	STATS_EVERY_FRAMES = 60 * 30,
+	STATS_EVERY_FRAMES = 60 * 10,
 };
 
 // --- Start-up self-checks (logged as PASS/FAIL to game:\coldchromebox360.log) ------------------
@@ -107,21 +110,28 @@ int main(void)
 	}
 	CC_LOGI("main", "display %ux%u", (unsigned)width, (unsigned)height);
 
-	if (!cc_audio_init() || !cc_audio_start())
-		CC_LOGE("main", "audio unavailable; continuing without sound");
-
+	// Rings and engine first: the UI may queue commands from its first frame.
+	const bool audio_ready = cc_audio_init();
 	cc_input_init();
 	cc_theme_init(CC_THEME_LIGHT);
 	// The UI owns the song: cc_blades_init builds the default song and primes the Core 1 exchange
-	// (cc_song_exchange_init) before the first block reads it.
+	// (cc_song_exchange_init) - before the feeder starts reading it.
 	static cc_ui_t ui;
 	cc_blades_init(&ui);
+	const bool audio_running = audio_ready && cc_audio_start();
+	cc_check("audio: xsdk audio client open, Core 1 feeder started", audio_running);
+	if (!audio_running)
+		CC_LOGE("main", "audio unavailable; continuing without sound");
 	cc_pools_log_usage();
 
 	uint64_t last_us = cc_time_us();
 	cc_audio_meter_t meter;
 	memset(&meter, 0, sizeof meter);
 	bool checked_audio = false;
+	// Frame CPU time (input + update + tessellation + GPU submission, between present_begin and
+	// present_end): the average and worst over each stats period. Over ~16 ms means missed vblanks.
+	uint64_t cpu_sum_us = 0, cpu_max_us = 0, draw_max_us = 0;
+	uint32_t cpu_frames = 0, last_missed = 0, overflow_frames = 0;
 	for (uint32_t frame = 0;; frame++) {
 		uint32_t address = 0;
 		status = xsdk_present_begin(&address, BEGIN_TIMEOUT_MS);
@@ -130,6 +140,7 @@ int main(void)
 			break;
 		}
 		const uint64_t now_us = cc_time_us();
+		const uint64_t work_start_us = now_us;
 		float dt = (float)(now_us - last_us) * 1.0e-6f;
 		last_us = now_us;
 		if (dt > 0.1f)
@@ -144,24 +155,46 @@ int main(void)
 		cc_theme_update(dt);
 		cc_blades_update(&ui, dt, have_meter ? &meter : NULL);
 
+		const uint64_t draw_start_us = cc_time_us();
 		cc_r_begin_frame(width, height);
 		cc_blades_draw(&ui);
 		cc_r_end_frame();
 		xsdk_gpu_resolve(address, width, height, CLEAR_ARGB);
 		xsdk_present_end();
+		const uint64_t work_end_us = cc_time_us();
+		const uint64_t cpu_us = work_end_us - work_start_us;
+		cpu_sum_us += cpu_us;
+		cpu_frames++;
+		cpu_max_us = cpu_us > cpu_max_us ? cpu_us : cpu_max_us;
+		draw_max_us = work_end_us - draw_start_us > draw_max_us ? work_end_us - draw_start_us : draw_max_us;
+		if (cc_r_stats()->overflows)
+			overflow_frames++; // geometry dropped: the renderer's per-frame vertex cap was hit
 
 		if (!checked_audio && frame == 120) {
 			checked_audio = true;
 			cc_check("audio: Core 1 feeder is rendering blocks", meter.blocks_rendered > 300);
 			cc_check("audio: no driver underruns in the first 2 s", meter.driver_silent == 0);
+			cc_check("render: first 2 s drew without vertex overflow", overflow_frames == 0);
+			// Leaving through Xbox Home skips the summary at exit, so give it now too.
+			cc_check_summary();
 		}
 		if (frame % STATS_EVERY_FRAMES == STATS_EVERY_FRAMES - 1) {
 			XsdkPresentStats ps;
 			xsdk_present_stats(&ps);
 			const cc_r_stats_t *rs = cc_r_stats();
-			CC_LOGI("main", "frame %u: %u vertices, %u draws, %u text, dsp %.1f%%, xrun %u, cmd drops %u",
-				(unsigned)frame, (unsigned)rs->vertices, (unsigned)rs->draws, (unsigned)rs->text_draws,
-				(double)(meter.dsp_load * 100.0f), (unsigned)meter.driver_silent, (unsigned)meter.cmd_dropped);
+			CC_LOGI("perf",
+				"frame %u: cpu avg %.2f ms max %.2f ms (draw max %.2f), missed vblanks +%u (total %u, late %u), "
+				"present wait max %u us; %u vertices, %u draws, %u overflow frames; dsp %.1f%%, voices %u, xrun %u, "
+				"cmd drops %u, meter drops %u, view %s",
+				(unsigned)frame, (double)cpu_sum_us / 1000.0 / (double)(cpu_frames ? cpu_frames : 1),
+				(double)cpu_max_us / 1000.0, (double)draw_max_us / 1000.0, (unsigned)(ps.missed - last_missed),
+				(unsigned)ps.missed, (unsigned)ps.late, (unsigned)ps.longest_wait_us, (unsigned)rs->vertices,
+				(unsigned)rs->draws, (unsigned)overflow_frames, (double)(meter.dsp_load * 100.0f),
+				(unsigned)meter.active_voices, (unsigned)meter.driver_silent, (unsigned)meter.cmd_dropped,
+				(unsigned)meter.meter_dropped, cc_view_name(ui.view));
+			last_missed = ps.missed;
+			cpu_sum_us = cpu_max_us = draw_max_us = 0;
+			cpu_frames = 0;
 		}
 	}
 

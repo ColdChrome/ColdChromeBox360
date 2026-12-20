@@ -273,7 +273,126 @@ void w_divider(float x, float y, float w)
 
 // --- Step cells -------------------------------------------------------------------------------------------
 
+// --- Look cache: record a widget's tessellation once, replay it translated -----------------------------
+//
+// The Sequencer draws 128 step pads and 32 knobs a frame (twice that in a blade transition), ~1,000
+// vertices a pad: tessellating them was over half the page's CPU time, which on Xenon alone overran
+// the 16.7 ms frame. A pad's look depends only on its kind, glow, size and the theme colours it
+// reads, so each look is recorded once at the origin and replayed translated (cc_r_replay): the
+// same triangles (the host previews are pixel-identical), a fraction of the work. Anything animated
+// per pad (the toggle / undo flash) is drawn directly. During a theme fade the colours change every
+// frame, so a look is re-recorded once that frame and replayed for the rest.
+enum {
+	LOOK_KEY_FLOATS = 24,
+	LOOK_SLOTS = 24,
+	LOOK_VERTICES = 2400,
+};
+
+typedef struct {
+	float key[LOOK_KEY_FLOATS];
+	uint32_t stamp;
+	cc_r_recording_t rec;
+} look_t;
+
+static look_t g_looks[LOOK_SLOTS];
+static cc_vertex_t g_look_storage[LOOK_SLOTS][LOOK_VERTICES];
+static uint32_t g_look_clock;
+static uint32_t g_look_hits, g_look_records, g_look_fallbacks;
+
+void ui_look_stats(uint32_t *hits, uint32_t *records, uint32_t *fallbacks)
+{
+	*hits = g_look_hits;
+	*records = g_look_records;
+	*fallbacks = g_look_fallbacks;
+}
+
+// Key builder: floats and colours, compared bit for bit (a NaN key never matches, so it just redraws).
+typedef struct {
+	float v[LOOK_KEY_FLOATS];
+	uint32_t n;
+} look_key_t;
+
+static void key_f(look_key_t *k, float f)
+{
+	if (k->n < LOOK_KEY_FLOATS)
+		k->v[k->n++] = f;
+}
+
+static void key_c(look_key_t *k, cc_color_t c)
+{
+	key_f(k, c.r);
+	key_f(k, c.g);
+	key_f(k, c.b);
+	key_f(k, c.a);
+}
+
+// Returns the slot for this key; *fresh says it must be recorded now.
+static look_t *look_get(const look_key_t *k, bool *fresh)
+{
+	g_look_clock++;
+	look_t *victim = &g_looks[0];
+	for (uint32_t i = 0; i < LOOK_SLOTS; i++) {
+		look_t *l = &g_looks[i];
+		if (l->rec.valid && memcmp(l->key, k->v, sizeof l->key) == 0) {
+			l->stamp = g_look_clock;
+			g_look_hits++;
+			*fresh = false;
+			return l;
+		}
+		if (victim->rec.valid && (!l->rec.valid || l->stamp < victim->stamp))
+			victim = l;
+	}
+	memcpy(victim->key, k->v, sizeof victim->key);
+	victim->stamp = g_look_clock;
+	victim->rec.vertices = g_look_storage[victim - g_looks];
+	victim->rec.capacity = LOOK_VERTICES;
+	victim->rec.valid = false;
+	g_look_records++;
+	*fresh = true;
+	return victim;
+}
+
+static void w_step_draw(float x, float y, float w, float h, ui_step_t kind, float glow);
+static void w_step_flash_under(float x, float y, float w, float h, ui_step_t kind, float flash);
+static void w_step_flash_over(float x, float y, float w, float h, float flash);
+
 void w_step(float x, float y, float w, float h, ui_step_t kind, float glow, float flash)
+{
+	if (flash > 0.0f)
+		w_step_flash_under(x, y, w, h, kind, flash);
+	const cc_theme_t *t = cc_theme();
+	look_key_t k = { .n = 0 };
+	memset(k.v, 0, sizeof k.v);
+	key_f(&k, 1.0f); // widget id: step pad
+	key_f(&k, (float)kind);
+	key_f(&k, glow);
+	key_f(&k, w);
+	key_f(&k, h);
+	key_f(&k, ui_dark());
+	const bool off = kind == STEP_OFF;
+	key_c(&k, off ? t->step_off_top : kind == STEP_LIME ? t->accent_lime : kind == STEP_CYAN ? t->accent_cyan
+		: t->accent_amber);
+	key_c(&k, off ? t->step_off_bottom : kind == STEP_LIME ? t->lime_hi : kind == STEP_CYAN ? t->cyan_hi
+		: t->amber_hi);
+	key_c(&k, t->step_border);
+	bool fresh;
+	look_t *l = look_get(&k, &fresh);
+	if (fresh) {
+		cc_r_record_begin(&l->rec);
+		w_step_draw(0.0f, 0.0f, w, h, kind, glow);
+		cc_r_record_end();
+	}
+	if (l->rec.valid) {
+		cc_r_replay(&l->rec, x, y);
+	} else {
+		g_look_fallbacks++;
+		w_step_draw(x, y, w, h, kind, glow);
+	}
+	if (flash > 0.0f)
+		w_step_flash_over(x, y, w, h, flash);
+}
+
+static void w_step_draw(float x, float y, float w, float h, ui_step_t kind, float glow)
 {
 	const cc_theme_t *t = cc_theme();
 	const float r = w * 0.16f;
@@ -298,11 +417,6 @@ void w_step(float x, float y, float w, float h, ui_step_t kind, float glow, floa
 	case STEP_OFF:
 		break;
 	}
-	if (flash > 0.0f) {
-		// Undo/redo/toggle flash: a white-hot bloom that decays.
-		const cc_color_t f = kind == STEP_OFF ? t->accent_lime : hi;
-		cc_r_glow(x, y, w, h, r + 2, 10.0f + 8.0f * flash, cc_color_alpha(f, 0.9f * flash));
-	}
 	if (kind != STEP_OFF && glow > 0.0f)
 		cc_r_glow(x - 1, y - 1, w + 2, h + 2, r + 2, 6.0f, cc_color_alpha(lit, 0.6f * glow));
 	// Pads as in the renders: a thin dark bezel, a bright inner rim, the body, and a gloss cap over
@@ -321,8 +435,21 @@ void w_step(float x, float y, float w, float h, ui_step_t kind, float glow, floa
 		cc_r_disc(x + w * 0.5f, y + h * 0.56f, w * 0.44f, &core);
 		cc_r_rrect(x + 2.5f, y + 2.2f, w - 5, h * 0.38f, r - 1.5f, rgba(0xFFFFFF, 0.45f), rgba(0xFFFFFF, 0.06f));
 	}
-	if (flash > 0.0f)
-		cc_r_rrect(x, y, w, h, r, rgba(0xFFFFFF, 0.65f * flash), rgba(0xFFFFFF, 0.35f * flash));
+}
+
+// The toggle / undo / redo flash, around a pad's base look: a white-hot bloom under it and a white
+// wash over it, both decaying with `flash`.
+static void w_step_flash_under(float x, float y, float w, float h, ui_step_t kind, float flash)
+{
+	const cc_theme_t *t = cc_theme();
+	const cc_color_t hi = kind == STEP_LIME ? t->lime_hi : kind == STEP_CYAN ? t->cyan_hi
+		: kind == STEP_AMBER ? t->amber_hi : kind == STEP_WHITE ? rgb(0xFFFFFF) : t->accent_lime;
+	cc_r_glow(x, y, w, h, w * 0.16f + 2, 10.0f + 8.0f * flash, cc_color_alpha(hi, 0.9f * flash));
+}
+
+static void w_step_flash_over(float x, float y, float w, float h, float flash)
+{
+	cc_r_rrect(x, y, w, h, w * 0.16f, rgba(0xFFFFFF, 0.65f * flash), rgba(0xFFFFFF, 0.35f * flash));
 }
 
 void w_cursor(float x, float y, float w, float h, float r, float time)
@@ -335,22 +462,17 @@ void w_cursor(float x, float y, float w, float h, float r, float time)
 
 // --- Knobs and faders ----------------------------------------------------------------------------------
 
-void w_knob(float cx, float cy, float r, float value, cc_color_t arc, bool big)
+// The knob's two value-independent layers (the arc's track; the body), each a cached look.
+static void knob_track(float cx, float cy, float r, bool big)
+{
+	const float a0 = 135.0f * CC_DEG, sweep = 270.0f * CC_DEG;
+	const float ring_in = r + (big ? 2.5f : 1.5f), ring_out = r + (big ? 6.0f : 3.5f);
+	cc_r_arc(cx, cy, ring_in, ring_out, a0, a0 + sweep, cc_theme()->knob_track);
+}
+
+static void knob_body(float cx, float cy, float r, bool big)
 {
 	const cc_theme_t *t = cc_theme();
-	value = cc_clamp01(value);
-	// 270-degree sweep from 135 deg (down-left) clockwise to 45 deg (down-right).
-	const float a0 = 135.0f * CC_DEG, sweep = 270.0f * CC_DEG;
-	const float av = a0 + sweep * value;
-	const float ring_in = r + (big ? 2.5f : 1.5f), ring_out = r + (big ? 6.0f : 3.5f);
-	// Track and lit arc (with glow).
-	cc_r_arc(cx, cy, ring_in, ring_out, a0, a0 + sweep, t->knob_track);
-	if (value > 0.001f) {
-		if (big)
-			cc_r_arc(cx, cy, ring_in - 1.5f, ring_out + 1.5f, a0, av, cc_color_alpha(arc, 0.22f));
-		cc_r_arc(cx, cy, ring_in, ring_out, a0, av, arc);
-	}
-	// Body: dark dome with a chrome rim.
 	if (big)
 		cc_r_glow_disc(cx, cy + r * 0.35f, r * 1.35f, rgba(0x000000, 0.35f));
 	const cc_grad_t rim = cc_grad2(cc_color_shade(t->knob_rim, 0.4f), cc_color_shade(t->knob_rim, -0.55f));
@@ -360,6 +482,58 @@ void w_knob(float cx, float cy, float r, float value, cc_color_t arc, bool big)
 	// Specular highlight on the dome.
 	cc_r_ellipse(cx - r * 0.12f, cy - r * 0.38f, r * 0.55f, r * 0.32f,
 		&(cc_grad_t){ .n = 2, .pos = { 0, 1 }, .col = { rgba(0xFFFFFF, 0.28f), rgba(0xFFFFFF, 0.0f) } }, 90.0f);
+}
+
+static void knob_layer(float cx, float cy, float r, bool big, bool body)
+{
+	const cc_theme_t *t = cc_theme();
+	look_key_t k = { .n = 0 };
+	memset(k.v, 0, sizeof k.v);
+	key_f(&k, body ? 3.0f : 2.0f); // widget id: knob body / knob track
+	key_f(&k, r);
+	key_f(&k, big ? 1.0f : 0.0f);
+	if (body) {
+		key_c(&k, t->knob_rim);
+		key_c(&k, t->knob_top);
+		key_c(&k, t->knob_bottom);
+	} else {
+		key_c(&k, t->knob_track);
+	}
+	bool fresh;
+	look_t *l = look_get(&k, &fresh);
+	if (fresh) {
+		cc_r_record_begin(&l->rec);
+		if (body)
+			knob_body(0.0f, 0.0f, r, big);
+		else
+			knob_track(0.0f, 0.0f, r, big);
+		cc_r_record_end();
+	}
+	if (l->rec.valid)
+		cc_r_replay(&l->rec, cx, cy);
+	else if (g_look_fallbacks++, body)
+		knob_body(cx, cy, r, big);
+	else
+		knob_track(cx, cy, r, big);
+}
+
+void w_knob(float cx, float cy, float r, float value, cc_color_t arc, bool big)
+{
+	const cc_theme_t *t = cc_theme();
+	value = cc_clamp01(value);
+	// 270-degree sweep from 135 deg (down-left) clockwise to 45 deg (down-right).
+	const float a0 = 135.0f * CC_DEG, sweep = 270.0f * CC_DEG;
+	const float av = a0 + sweep * value;
+	const float ring_in = r + (big ? 2.5f : 1.5f), ring_out = r + (big ? 6.0f : 3.5f);
+	// Track and lit arc (with glow). Layers keep their order: track, lit arc, body, pointer.
+	knob_layer(cx, cy, r, big, false);
+	if (value > 0.001f) {
+		if (big)
+			cc_r_arc(cx, cy, ring_in - 1.5f, ring_out + 1.5f, a0, av, cc_color_alpha(arc, 0.22f));
+		cc_r_arc(cx, cy, ring_in, ring_out, a0, av, arc);
+	}
+	// Body: dark dome with a chrome rim.
+	knob_layer(cx, cy, r, big, true);
 	// Pointer.
 	const float ca = cosf(av), sa = sinf(av);
 	cc_r_line(cx + ca * r * 0.25f, cy + sa * r * 0.25f, cx + ca * r * 0.82f, cy + sa * r * 0.82f, big ? 3.0f : 2.0f,

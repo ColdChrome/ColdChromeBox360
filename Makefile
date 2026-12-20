@@ -19,7 +19,7 @@ HOST_LDFLAGS := -pthread -lm -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=real
 APP_SRCS := $(sort $(shell find src -name '*.c'))
 HOST_SRCS := $(filter-out src/main.c,$(APP_SRCS)) $(sort $(wildcard tests/host/*.c))
 
-.PHONY: all xex xsdk test preview clean
+.PHONY: all xex xsdk test preview perf clean
 
 all: xex
 
@@ -52,6 +52,12 @@ preview:
 	$(HOST_CC) $(HOST_CFLAGS) -Itools/preview $(PREVIEW_SRCS) -o $(BUILD)/preview/preview_dump -pthread -lm
 	./$(BUILD)/preview/preview_dump $(BUILD)/preview $(PREVIEW_ONLY)
 	python3 tools/preview/render_preview.py $(BUILD)/preview $(PREVIEW_ARGS)
+
+# CPU cost of a frame for the heaviest screens and transitions, with a Xenon estimate.
+perf:
+	@mkdir -p $(BUILD)/perf
+	$(HOST_CC) $(HOST_CFLAGS) $(filter-out src/main.c,$(APP_SRCS)) tools/perf/perf_frame.c -o $(BUILD)/perf/perf_frame -pthread -lm
+	./$(BUILD)/perf/perf_frame $(PERF_FRAMES)
 
 clean:
 	rm -rf $(BUILD)

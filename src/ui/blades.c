@@ -86,6 +86,23 @@ void ui_mark_dirty(cc_ui_t *ui)
 	ui->song_dirty = true;
 }
 
+// An A + stick edit (Sequencer velocity / pitch / row knobs, Drum Synths and Synth Rack knobs) is
+// one history command from its first stick movement to A's release, which the screen's own input
+// handler sees. When something else takes the pad first, the release never reaches it: before this,
+// ui->a_edit stayed set - the left stick stopped driving the filter / resonance macros on every
+// blade until A was pressed again on that screen - and the open command was dropped by the next
+// undo / reroll, so the edit could not be undone.
+void ui_end_edit(cc_ui_t *ui)
+{
+	ui->a_edit = false;
+	ui->a_moved = false;
+	if (ui->edit_open) {
+		cc_history_commit(&ui->song);
+		ui->edit_open = false;
+		ui_publish(ui);
+	}
+}
+
 void ui_flash_all(cc_ui_t *ui)
 {
 	const uint32_t len = cc_pattern_length(&ui->song.patterns[ui->song.current_pattern]);
@@ -152,6 +169,7 @@ static void apply_flash(cc_ui_t *ui, const cc_history_flash_t *f)
 
 bool ui_undo(cc_ui_t *ui)
 {
+	ui_end_edit(ui); // an edit in progress is committed first, so this undoes it
 	const cc_cmd_info_t *top = cc_history_peek(0);
 	char label[64];
 	snprintf(label, sizeof label, "Undo: %s", top ? top->label : "");
@@ -169,6 +187,7 @@ bool ui_undo(cc_ui_t *ui)
 
 bool ui_redo(cc_ui_t *ui)
 {
+	ui_end_edit(ui);
 	const cc_cmd_info_t *next = cc_history_peek_redo();
 	char label[64];
 	snprintf(label, sizeof label, "Redo: %s", next ? next->label : "");
@@ -226,6 +245,7 @@ void ui_reset_track(cc_ui_t *ui)
 
 void ui_reroll(cc_ui_t *ui)
 {
+	ui_end_edit(ui);
 	begin_cmd(ui, CC_CMD_SONG, 0, 0, "Reroll Seed");
 	// Entropy: frame time mixed with the current seed, so two rerolls never repeat.
 	const uint64_t entropy = cc_hash64(ui->song.seed, (uint64_t)(ui->time * 1000.0f) + ui->song.version);
@@ -296,6 +316,7 @@ void ui_switch_view(cc_ui_t *ui, cc_view_t view, cc_transition_t how)
 {
 	if (view == ui->view || (unsigned)view >= CC_VIEW_COUNT)
 		return;
+	ui_end_edit(ui); // the new screen won't see A's release
 	ui->prev_view = ui->view;
 	ui->view = view;
 	ui->transition = how;
@@ -537,6 +558,10 @@ bool cc_blades_input(cc_ui_t *ui, const cc_pad_state_t *pad)
 	}
 	if (pad->buttons & (CC_BTN_DPAD_UP | CC_BTN_DPAD_DOWN | CC_BTN_DPAD_LEFT | CC_BTN_DPAD_RIGHT | CC_BTN_A))
 		ui->cursor_idle = 0.0f;
+	// A is up and wasn't released this poll, yet an edit is still marked open: its release went
+	// somewhere else (an overlay, another pad, a disconnect). Close it.
+	if ((ui->a_edit || ui->edit_open) && !(pad->buttons & CC_BTN_A) && !(pad->released & CC_BTN_A))
+		ui_end_edit(ui);
 
 	const bool back_tap = (pad->released & CC_BTN_BACK) && !ui->chord_back;
 	const bool start_tap = (pad->released & CC_BTN_START) && !ui->chord_start;
@@ -564,11 +589,13 @@ bool cc_blades_input(cc_ui_t *ui, const cc_pad_state_t *pad)
 		return false;
 	}
 	if (back_tap) {
+		ui_end_edit(ui);
 		ui->qm_open = true;
 		ui->qm_sel = CC_QM_UNDO;
 		return false;
 	}
 	if (start_tap) {
+		ui_end_edit(ui);
 		ui->vault_open = true;
 		return false;
 	}

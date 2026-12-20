@@ -64,10 +64,18 @@ list for buffers handed between threads. GPU memory is separate: the renderer ma
 ## Rendering
 
 `renderer.c` tessellates all shapes (gradient rects, rounded rects, circles, arcs, glass panels,
-LED cells, controller glyphs) on the CPU into a staging batch, copies it with 32-bit volatile
-stores into write-combined GPU memory, invalidates it, and draws one triangle list per flush with
-source-alpha blending. Text uses xsdk's 10x20 bitmap font; a text call flushes the batch because
-it changes GPU state. A layer transform (offset plus opacity) drives blade slides and fades.
+LED cells, controller glyphs) on the CPU into a 16,383-vertex (512 KiB) staging batch that stays in
+Xenon's L2, copies each full batch with xsdk's `memcpy` (in-order stores, safe in write-combined
+memory, ~10x a volatile word loop) into a triple-buffered vertex ring, invalidates it, and draws one
+triangle list per flush with source-alpha blending. A flush is one `xsdk_gpu_draw`, whose count is a
+16-bit field, so the batch bound also keeps every draw under 65,535 vertices. Widgets drawn many
+times a frame with one look (the Sequencer's step pads and knob bodies) are recorded once
+(`cc_r_record_begin`) and replayed translated (`cc_r_replay`): identical triangles at a fraction of
+the CPU cost. `make perf` times the heaviest screens and transitions on the host with a Xenon
+estimate; the main loop logs frame CPU time, missed vblanks and DSP load every 10 s. Text is baked
+Roboto glyphs in the same atlas, so it batches with the shapes (xsdk's 10x20 bitmap font stays
+open as a fallback). A layer transform (projective matrix plus opacity) drives blade slides, the
+Quick Menu pop-out and the Media Vault door swing.
 
 ## Themes and motion
 

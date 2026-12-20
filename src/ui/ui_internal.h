@@ -88,6 +88,8 @@ typedef enum {
 	STEP_WHITE,
 } ui_step_t;
 void w_step(float x, float y, float w, float h, ui_step_t kind, float glow, float flash);
+// Look cache counters (widgets.c): replays, recordings, and recordings that overflowed and drew directly.
+void ui_look_stats(uint32_t *hits, uint32_t *records, uint32_t *fallbacks);
 void w_cursor(float x, float y, float w, float h, float r, float time);
 // Rotary knob: value 0..1 over a 270-degree sweep; arc shows the value in `arc`.
 void w_knob(float cx, float cy, float r, float value, cc_color_t arc, bool big);
@@ -198,6 +200,9 @@ void vault_input(cc_ui_t *ui, const cc_pad_state_t *pad);
 // --- Actions (shared by the Quick Menu and the per-view buttons) ------------------------------------------
 void ui_publish(cc_ui_t *ui);               // cc_song_publish now
 void ui_mark_dirty(cc_ui_t *ui);            // publish soon (rate-limited, for stick macros)
+// Ends an A + stick edit whose A release the screen will not see (an overlay took the pad, the view
+// changed, undo / redo, the pad was swapped or unplugged): commits it to history and publishes it.
+void ui_end_edit(cc_ui_t *ui);
 void ui_toggle_step(cc_ui_t *ui, uint32_t track, uint32_t step);
 void ui_set_step(cc_ui_t *ui, uint32_t track, uint32_t step, uint8_t velocity, int8_t pitch, const char *label);
 bool ui_undo(cc_ui_t *ui);

@@ -1,0 +1,62 @@
+// ColdChromeBox360 - Core 2 background job runner (storage_crate).
+//
+// Everything slow the storage modules do - crawling drives, parsing banks, decoding samples,
+// writing projects and bounces, ripping discs - runs on hardware thread 4 (Core 2) at
+// CC_PRIORITY_WORKER, never on Core 0 (UI) or Core 1 (audio). A worker is a thread with a small
+// lock-free job ring that Core 0 alone submits to (SPSC); when the ring is empty the thread
+// blocks on a condition variable instead of spinning, so it costs nothing while idle and never
+// delays the kernel's audio callback that also runs on hw thread 4 (xsdk docs/GUIDE.md, Audio).
+//
+// Two workers run: "storage" (scan, banks, decode, project, bounce) and "ripper" (long copies),
+// so a rip in the background never stalls a crate scan. Jobs report progress through atomics or
+// their own SPSC rings and never touch UI state directly.
+#ifndef CC_WORKER_H
+#define CC_WORKER_H
+
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "../core/cc_spsc.h"
+#include "../core/cc_thread.h"
+
+enum {
+	CC_WORKER_QUEUE = 16,
+	CC_WORKER_STACK = 256 * 1024,
+};
+
+typedef void (*cc_job_fn_t)(void *context);
+
+typedef struct {
+	cc_job_fn_t fn;
+	void *context;
+} cc_job_t;
+
+typedef struct {
+	cc_spsc_t ring;
+	cc_job_t storage[CC_WORKER_QUEUE];
+	cc_thread_t thread;
+	pthread_mutex_t mutex;
+	pthread_cond_t wake;
+	const char *name;
+	uint32_t submitted; // Core 0 writes
+	uint32_t completed; // worker writes (atomic)
+	bool stop;
+	bool started;
+} cc_worker_t;
+
+bool cc_worker_start(cc_worker_t *w, const char *name);
+// Lets queued jobs finish, then joins.
+void cc_worker_stop(cc_worker_t *w);
+// Core 0 only. False if the queue is full.
+bool cc_worker_submit(cc_worker_t *w, cc_job_fn_t fn, void *context);
+// True when every submitted job has completed.
+bool cc_worker_idle(const cc_worker_t *w);
+// Waits (sleeping) for idle; for shutdown and tests. Returns false on timeout.
+bool cc_worker_wait_idle(const cc_worker_t *w, uint32_t timeout_ms);
+
+// The two application workers (started by cc_storage_init).
+cc_worker_t *cc_storage_worker(void);
+cc_worker_t *cc_ripper_worker(void);
+
+#endif

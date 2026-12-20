@@ -37,7 +37,12 @@
 enum {
 	CC_SCREEN_W = 1280,
 	CC_SCREEN_H = 720,
-	CC_R_MAX_VERTICES = 240000, // per frame (the Sequencer page is ~130k; a slide draws two pages)
+	CC_R_MAX_VERTICES = 240000, // per frame (the Sequencer page is ~150k; a slide draws two pages)
+	// The CPU staging batch, flushed (one draw) whenever full. Small enough to stay in Xenon's 1 MB
+	// L2 between tessellation and the copy into write-combined memory, and a multiple of 3 below
+	// xsdk_gpu_draw's limit of 65535 vertices a draw (its count is a 16-bit field: a bigger draw
+	// silently loses the high bits on the console).
+	CC_R_BATCH_VERTICES = 16383,
 	CC_R_FRAMES_IN_FLIGHT = 3,
 	CC_GRAD_MAX_STOPS = 8,
 	CC_R_CLIP_DEPTH = 8,
@@ -159,6 +164,25 @@ void cc_r_image(float x, float y, float w, float h, float u0, float v0, float u1
 void cc_r_image_quad(const float xy[8], float u0, float v0, float u1, float v1, cc_color_t tint);
 // Same with a colour per corner.
 void cc_r_image_quad4(const float xy[8], float u0, float v0, float u1, float v1, const cc_color_t c[4]);
+
+// --- Recordings (tessellate once, replay many times) ---------------------------------------------
+// Between cc_r_record_begin and cc_r_record_end every primitive appends its vertices to `rec`, in
+// untransformed pixel coordinates with straight colour, instead of drawing. cc_r_replay then emits
+// them translated by (dx, dy) through the current layer transform, opacity and clip, exactly as
+// drawing the same primitives there would (shapes are translation invariant), at a fraction of the
+// CPU cost: no paths, normals, gradient evaluation or libm. Used for widgets drawn dozens of times
+// a frame with the same look (the Sequencer's 128 step pads). No clip changes while recording.
+// A recording that ran out of room is marked !valid and must not be replayed.
+typedef struct {
+	cc_vertex_t *vertices; // caller's storage
+	uint32_t capacity;
+	uint32_t count;
+	bool valid;
+} cc_r_recording_t;
+
+void cc_r_record_begin(cc_r_recording_t *rec);
+void cc_r_record_end(void);
+void cc_r_replay(const cc_r_recording_t *rec, float dx, float dy);
 
 #if !defined(__XSDK__)
 // Host builds only: receives everything the renderer would draw (tools/preview rasterises it into a
