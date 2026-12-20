@@ -1,13 +1,13 @@
-// ColdChromeBox360 - Core 1 real-time audio thread and engine (dsp_audio).
+// ColdChromeBox360 - Core 1 real-time audio thread: rings, live engine, xsdk feeder (dsp_audio).
 //
-// REAL-TIME RULES for everything reachable from feeder_main()'s loop:
+// REAL-TIME RULES for everything reachable from feeder_main()'s loop (and so from
+// cc_engine_render, engine.c, and every instrument/FX module it calls):
 //   * no malloc/free/realloc/calloc, no printf/log, no file or network I/O, no locks, no syscalls
 //     other than the xsdk audio wait itself;
-//   * every loop is bounded by CC_AUDIO_BLOCK or CC_AUDIO_MAX_VOICES or a ring capacity.
-// tests/host/test_audio.c renders thousands of blocks under a malloc trap to enforce the first.
+//   * every loop is bounded by CC_AUDIO_BLOCK, a voice/track count or a ring capacity.
+// tests/host renders tens of thousands of blocks under a malloc trap to enforce the first.
 #include "audio_thread.h"
 
-#include <math.h>
 #include <string.h>
 
 #include "../core/cc_log.h"
@@ -20,257 +20,25 @@
 #include "xsdk/kernel.h"
 #endif
 
-// --- Tables -----------------------------------------------------------------------------------
-
-enum {
-	SINE_BITS = 11,
-	SINE_SIZE = 1 << SINE_BITS,
-	SINE_SHIFT = 32 - SINE_BITS,
-};
-
-static float g_sine[SINE_SIZE + 1];
-static uint32_t g_note_step[128];
-static bool g_tables_ready;
-
-static const float k_test_tone_hz = 440.0f;
-static const float k_test_tone_gain = 0.25f; // -12 dBFS
-
-static uint32_t hz_to_step(float hz)
-{
-	return (uint32_t)(hz / (float)CC_AUDIO_RATE * 4294967296.0);
-}
-
-void cc_audio_tables_init(void)
-{
-	if (g_tables_ready)
-		return;
-	for (uint32_t i = 0; i <= SINE_SIZE; i++)
-		g_sine[i] = sinf(2.0f * (float)M_PI * (float)i / (float)SINE_SIZE);
-	for (uint32_t n = 0; n < 128; n++)
-		g_note_step[n] = hz_to_step(440.0f * powf(2.0f, ((float)n - 69.0f) / 12.0f));
-	g_tables_ready = true;
-}
-
-static inline float sine_lookup(uint32_t phase)
-{
-	const uint32_t index = phase >> SINE_SHIFT;
-	const float frac = (float)(phase & ((1u << SINE_SHIFT) - 1)) * (1.0f / (float)(1u << SINE_SHIFT));
-	const float a = g_sine[index];
-	return a + (g_sine[index + 1] - a) * frac;
-}
-
-static inline float wave_sample(uint8_t wave, uint32_t phase)
-{
-	const float unit = (float)phase * (1.0f / 4294967296.0f); // 0..1
-	switch (wave) {
-	case 1: // saw
-		return 2.0f * unit - 1.0f;
-	case 2: // square
-		return unit < 0.5f ? 1.0f : -1.0f;
-	case 3: // triangle
-		return unit < 0.5f ? 4.0f * unit - 1.0f : 3.0f - 4.0f * unit;
-	default:
-		return sine_lookup(phase);
-	}
-}
-
-// --- Engine -----------------------------------------------------------------------------------
-
-static const float k_param_defaults[CC_AUDIO_PARAM_COUNT] = {
-	[CC_AUDIO_PARAM_MASTER_GAIN] = 0.8f,
-	[CC_AUDIO_PARAM_PREVIEW_DECAY] = 0.35f,
-	[CC_AUDIO_PARAM_PREVIEW_WAVE] = 0.0f,
-};
-static const float k_param_min[CC_AUDIO_PARAM_COUNT] = { 0.0f, 0.02f, 0.0f };
-static const float k_param_max[CC_AUDIO_PARAM_COUNT] = { 1.5f, 4.0f, 3.0f };
-
-void cc_audio_engine_init(cc_audio_engine_t *engine)
-{
-	memset(engine, 0, sizeof *engine);
-	memcpy(engine->params, k_param_defaults, sizeof engine->params);
-}
-
-static cc_voice_t *allocate_voice(cc_audio_engine_t *engine)
-{
-	cc_voice_t *oldest = &engine->voices[0];
-	for (uint32_t i = 0; i < CC_AUDIO_MAX_VOICES; i++) {
-		cc_voice_t *v = &engine->voices[i];
-		if (!v->active)
-			return v;
-		if (v->age < oldest->age)
-			oldest = v;
-	}
-	return oldest; // steal the oldest voice
-}
-
-static void note_on(cc_audio_engine_t *engine, const cc_audio_cmd_t *cmd)
-{
-	if (cmd->velocity == 0) {
-		return;
-	}
-	cc_voice_t *v = allocate_voice(engine);
-	const float decay_s = engine->params[CC_AUDIO_PARAM_PREVIEW_DECAY];
-	v->active = true;
-	v->track = cmd->track;
-	v->note = cmd->note & 0x7F;
-	v->wave = (uint8_t)engine->params[CC_AUDIO_PARAM_PREVIEW_WAVE];
-	v->phase = 0;
-	v->step = g_note_step[v->note];
-	v->amp = 1.0f;
-	// -60 dB over decay_s seconds.
-	v->decay_mul = expf(logf(0.001f) / (decay_s * (float)CC_AUDIO_RATE));
-	const float vel = (float)(cmd->velocity > 127 ? 127 : cmd->velocity) / 127.0f;
-	v->gain = 0.3f * vel * vel;
-	// Spread the 8 sequencer tracks across the stereo field, equal-power.
-	const float pan = ((float)(cmd->track & 7) - 3.5f) / 3.5f * 0.6f; // -0.6..0.6
-	const float angle = (pan + 1.0f) * 0.25f * (float)M_PI;
-	v->pan_l = cosf(angle);
-	v->pan_r = sinf(angle);
-	v->age = ++engine->voice_clock;
-}
-
-void cc_audio_engine_command(cc_audio_engine_t *engine, const cc_audio_cmd_t *cmd)
-{
-	switch ((cc_audio_cmd_type_t)cmd->type) {
-	case CC_AUDIO_CMD_NOTE_ON:
-		note_on(engine, cmd);
-		break;
-	case CC_AUDIO_CMD_NOTE_OFF:
-		for (uint32_t i = 0; i < CC_AUDIO_MAX_VOICES; i++) {
-			cc_voice_t *v = &engine->voices[i];
-			if (v->active && v->track == cmd->track && v->note == cmd->note) {
-				// Fast release (~10 ms) rather than a click.
-				v->decay_mul = 0.9857f;
-			}
-		}
-		break;
-	case CC_AUDIO_CMD_SET_PARAM:
-		if (cmd->param < CC_AUDIO_PARAM_COUNT && isfinite(cmd->value)) {
-			float value = cmd->value;
-			if (value < k_param_min[cmd->param])
-				value = k_param_min[cmd->param];
-			if (value > k_param_max[cmd->param])
-				value = k_param_max[cmd->param];
-			engine->params[cmd->param] = value;
-		}
-		break;
-	case CC_AUDIO_CMD_PANIC:
-		for (uint32_t i = 0; i < CC_AUDIO_MAX_VOICES; i++)
-			engine->voices[i].active = false;
-		engine->test_tone = false;
-		break;
-	case CC_AUDIO_CMD_TEST_TONE:
-		engine->test_tone = cmd->value != 0.0f;
-		break;
-	default:
-		break;
-	}
-}
-
-uint32_t cc_audio_engine_active_voices(const cc_audio_engine_t *engine)
-{
-	uint32_t n = 0;
-	for (uint32_t i = 0; i < CC_AUDIO_MAX_VOICES; i++)
-		n += engine->voices[i].active;
-	return n;
-}
-
-static inline int16_t quantize(float x, uint32_t *clipped)
-{
-	float scaled = x * 32767.0f;
-	if (scaled > 32767.0f) {
-		(*clipped)++;
-		scaled = 32767.0f;
-	} else if (scaled < -32768.0f) {
-		(*clipped)++;
-		scaled = -32768.0f;
-	}
-	// Round half away from zero.
-	return (int16_t)(scaled >= 0.0f ? scaled + 0.5f : scaled - 0.5f);
-}
-
-void cc_audio_engine_render_s16(cc_audio_engine_t *engine, int16_t *out, uint32_t frames)
-{
-	if (frames > CC_AUDIO_BLOCK)
-		frames = CC_AUDIO_BLOCK;
-	float *const bl = engine->bus_l;
-	float *const br = engine->bus_r;
-	memset(bl, 0, frames * sizeof *bl);
-	memset(br, 0, frames * sizeof *br);
-
-	for (uint32_t vi = 0; vi < CC_AUDIO_MAX_VOICES; vi++) {
-		cc_voice_t *v = &engine->voices[vi];
-		if (!v->active)
-			continue;
-		uint32_t phase = v->phase;
-		float amp = v->amp;
-		const float gl = v->gain * v->pan_l;
-		const float gr = v->gain * v->pan_r;
-		for (uint32_t i = 0; i < frames; i++) {
-			const float s = wave_sample(v->wave, phase) * amp;
-			bl[i] += s * gl;
-			br[i] += s * gr;
-			phase += v->step;
-			amp *= v->decay_mul;
-		}
-		v->phase = phase;
-		v->amp = amp;
-		if (amp < 1.0e-4f)
-			v->active = false;
-	}
-
-	if (engine->test_tone) {
-		const uint32_t step = hz_to_step(k_test_tone_hz);
-		for (uint32_t i = 0; i < frames; i++) {
-			const float s = sine_lookup(engine->test_phase) * k_test_tone_gain;
-			bl[i] += s;
-			br[i] += s;
-			engine->test_phase += step;
-		}
-	}
-
-	const float master = engine->params[CC_AUDIO_PARAM_MASTER_GAIN];
-	for (uint32_t i = 0; i < frames; i++) {
-		out[2 * i] = quantize(bl[i] * master, &engine->clipped_samples);
-		out[2 * i + 1] = quantize(br[i] * master, &engine->clipped_samples);
-	}
-}
-
-void cc_audio_measure(const int16_t *in, uint32_t frames, cc_audio_meter_t *m)
-{
-	float pl = 0.0f, pr = 0.0f, sl = 0.0f, sr = 0.0f;
-	for (uint32_t i = 0; i < frames; i++) {
-		const float l = (float)in[2 * i] * (1.0f / 32768.0f);
-		const float r = (float)in[2 * i + 1] * (1.0f / 32768.0f);
-		const float al = fabsf(l), ar = fabsf(r);
-		if (al > pl)
-			pl = al;
-		if (ar > pr)
-			pr = ar;
-		sl += l * l;
-		sr += r * r;
-	}
-	m->peak_l = pl;
-	m->peak_r = pr;
-	m->rms_l = frames ? sqrtf(sl / (float)frames) : 0.0f;
-	m->rms_r = frames ? sqrtf(sr / (float)frames) : 0.0f;
-}
-
 // --- Rings and thread -------------------------------------------------------------------------
 
 static cc_spsc_t g_cmd_ring;
 static cc_spsc_t g_meter_ring;
 static CC_ALIGNED(CC_CACHE_LINE) cc_audio_cmd_t g_cmd_storage[CC_AUDIO_CMD_RING];
 static CC_ALIGNED(CC_CACHE_LINE) cc_audio_meter_t g_meter_storage[CC_AUDIO_METER_RING];
-static cc_audio_engine_t g_engine;
+static cc_engine_t g_engine;
+// Rendered when the UI has not published a song yet (the exchange's slots are still zero), so
+// auditions and the test tone work from the first frame.
+static cc_song_t g_fallback_song;
 static CC_ALIGNED(CC_CACHE_LINE) int16_t g_block_s16[CC_AUDIO_BLOCK * 2];
 static uint32_t g_cmd_dropped; // UI side only
 static volatile bool g_running;
 
 bool cc_audio_init(void)
 {
-	cc_audio_tables_init();
-	cc_audio_engine_init(&g_engine);
+	cc_engine_init(&g_engine);
+	g_engine.analysis = true; // spectrum + scope for the visualizer
+	cc_song_init_default(&g_fallback_song);
 	if (!cc_spsc_init(&g_cmd_ring, g_cmd_storage, CC_AUDIO_CMD_RING, sizeof(cc_audio_cmd_t)) ||
 		!cc_spsc_init(&g_meter_ring, g_meter_storage, CC_AUDIO_METER_RING, sizeof(cc_audio_meter_t))) {
 		CC_LOGE("audio", "ring init failed");
@@ -288,22 +56,63 @@ bool cc_audio_send(const cc_audio_cmd_t *cmd)
 	return false;
 }
 
+static bool send_simple(uint8_t type, uint8_t track, uint8_t note, uint8_t velocity, uint16_t param, float value,
+	const void *ptr)
+{
+	const cc_audio_cmd_t cmd = {
+		.type = type, .track = track, .note = note, .velocity = velocity, .param = param, .value = value, .ptr = ptr,
+	};
+	return cc_audio_send(&cmd);
+}
+
+bool cc_audio_play(cc_play_mode_t mode, uint32_t start)
+{
+	return send_simple(CC_AUDIO_CMD_PLAY, (uint8_t)mode, 0, 0, (uint16_t)start, 0.0f, NULL);
+}
+
+bool cc_audio_stop(void)
+{
+	return send_simple(CC_AUDIO_CMD_STOP, 0, 0, 0, 0, 0.0f, NULL);
+}
+
+bool cc_audio_set_live(const cc_live_t *live)
+{
+	return send_simple(CC_AUDIO_CMD_SET_LIVE, live->mute_mask, live->stutter, live->fill, 0, 0.0f, NULL);
+}
+
+bool cc_audio_audition(uint8_t track, uint8_t note, uint8_t velocity)
+{
+	return send_simple(CC_AUDIO_CMD_NOTE_ON, track, note, velocity, 0, 0.0f, NULL);
+}
+
 bool cc_audio_note_on(uint8_t track, uint8_t note, uint8_t velocity)
 {
-	const cc_audio_cmd_t cmd = { .type = CC_AUDIO_CMD_NOTE_ON, .track = track, .note = note, .velocity = velocity };
-	return cc_audio_send(&cmd);
+	return cc_audio_audition(track, note, velocity);
+}
+
+bool cc_audio_note_off(uint8_t track, uint8_t note)
+{
+	return send_simple(CC_AUDIO_CMD_NOTE_OFF, track, note, 0, 0, 0.0f, NULL);
 }
 
 bool cc_audio_set_param(cc_audio_param_t param, float value)
 {
-	const cc_audio_cmd_t cmd = { .type = CC_AUDIO_CMD_SET_PARAM, .param = (uint16_t)param, .value = value };
-	return cc_audio_send(&cmd);
+	return send_simple(CC_AUDIO_CMD_SET_PARAM, 0, 0, 0, (uint16_t)param, value, NULL);
+}
+
+bool cc_audio_set_sample(uint32_t slot, const cc_sample_t *sample)
+{
+	return send_simple(CC_AUDIO_CMD_SET_SAMPLE, 0, 0, 0, (uint16_t)slot, 0.0f, sample);
+}
+
+bool cc_audio_test_tone(bool on)
+{
+	return send_simple(CC_AUDIO_CMD_TEST_TONE, 0, 0, 0, 0, on ? 1.0f : 0.0f, NULL);
 }
 
 bool cc_audio_panic(void)
 {
-	const cc_audio_cmd_t cmd = { .type = CC_AUDIO_CMD_PANIC };
-	return cc_audio_send(&cmd);
+	return send_simple(CC_AUDIO_CMD_PANIC, 0, 0, 0, 0, 0.0f, NULL);
 }
 
 bool cc_audio_poll_meter(cc_audio_meter_t *out)
@@ -326,19 +135,21 @@ static void process_block(uint32_t blocks, uint32_t meter_dropped, uint32_t driv
 	cc_audio_cmd_t cmd;
 	// Bounded: at most the ring's capacity per block.
 	for (uint32_t n = 0; n < CC_AUDIO_CMD_RING && cc_spsc_pop(&g_cmd_ring, &cmd); n++)
-		cc_audio_engine_command(&g_engine, &cmd);
-	cc_audio_engine_render_s16(&g_engine, g_block_s16, CC_AUDIO_BLOCK);
+		cc_engine_command(&g_engine, &cmd);
+	const cc_song_t *song = cc_song_acquire();
+	if (!song || !(song->bpm >= 1.0f))
+		song = &g_fallback_song; // nothing published yet
+	cc_engine_render(&g_engine, song, CC_AUDIO_BLOCK, g_block_s16, NULL);
 
-	cc_audio_meter_t meter;
+	static cc_audio_meter_t meter; // 1.3 KB: kept off the feeder's stack
 	memset(&meter, 0, sizeof meter);
 	cc_audio_measure(g_block_s16, CC_AUDIO_BLOCK, &meter);
+	cc_engine_fill_meter(&g_engine, &meter);
 	const uint64_t elapsed = cc_time_us() - start_us;
 	meter.dsp_load = (float)elapsed / (1.0e6f * (float)CC_AUDIO_BLOCK / (float)CC_AUDIO_RATE);
 	meter.blocks_rendered = blocks;
-	meter.active_voices = cc_audio_engine_active_voices(&g_engine);
 	meter.meter_dropped = meter_dropped;
 	meter.driver_silent = driver_silent;
-	meter.clipped_samples = g_engine.clipped_samples;
 	if (!cc_spsc_push(&g_meter_ring, &meter))
 		*meter_dropped_out = meter_dropped + 1;
 }
@@ -410,7 +221,7 @@ bool cc_audio_start(void)
 	return true;
 }
 
-void cc_audio_stop(void)
+void cc_audio_shutdown(void)
 {
 	if (!g_running)
 		return;
@@ -433,7 +244,7 @@ bool cc_audio_start(void)
 	return true;
 }
 
-void cc_audio_stop(void)
+void cc_audio_shutdown(void)
 {
 	g_running = false;
 }

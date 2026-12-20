@@ -21,6 +21,7 @@ typedef enum {
 	CC_CMD_PATTERN,         // a whole pattern slot (paste, reset track, generate)
 	CC_CMD_SONG_SETTINGS,   // bpm, swing, genre, key, scale, seed, energy, vibe
 	CC_CMD_CHAIN,           // the arranger chain
+	CC_CMD_SONG,            // the whole song (Reroll / Generate / genre change / project load)
 } cc_cmd_kind_t;
 
 typedef struct {
@@ -51,5 +52,18 @@ const cc_cmd_info_t *cc_history_peek_redo(void);
 void cc_history_clear(void);
 
 bool cc_history_init_ok(void); // returns true
+
+// --- Additions (seq_theory) ---
+// Fills info->label with the default label for its kind ("Step 08 <verb>", "Track 03 <verb>",
+// "<verb> Pattern A2", ...). cc_history_begin does this itself when the label is empty, with the
+// verb "Edit". Steps and tracks are numbered from 1, as the Sequencer blade shows them.
+void cc_history_default_label(cc_cmd_info_t *info, const char *verb);
+enum {
+	CC_HISTORY_SONG_SLOTS = 8, // whole-song commands kept (each holds two ~70 KB songs)
+};
+
+// Notes: commands whose after-state equals their before-state are not recorded (and do not clear
+// the redo list). Only CC_HISTORY_SONG_SLOTS whole-song commands fit; recording another one drops
+// the oldest history up to and including the oldest whole-song command. Core 0 only.
 
 #endif

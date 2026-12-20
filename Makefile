@@ -42,14 +42,16 @@ $(BUILD)/host/cc_tests: $(HOST_SRCS) $(shell find src tests -name '*.h')
 test: $(BUILD)/host/cc_tests
 	./$(BUILD)/host/cc_tests
 
-PREVIEW_SRCS := $(filter-out src/main.c,$(APP_SRCS)) tools/preview/preview_dump.c
+PREVIEW_SRCS := $(filter-out src/main.c,$(APP_SRCS)) tools/preview/preview_dump.c tools/preview/raster.c
 
-# PNG previews of every blade in both themes, rendered on the PC (needs python3 with numpy + Pillow).
+# PNG previews of every blade in both themes (plus overlays and mid-transition frames), rasterised on
+# the PC from the exact triangles the console draws (needs python3 with Pillow). PREVIEW_ARGS=--docs
+# refreshes docs/preview/.
 preview:
 	@mkdir -p $(BUILD)/preview
-	$(HOST_CC) $(HOST_CFLAGS) $(PREVIEW_SRCS) -o $(BUILD)/preview/preview_dump -pthread -lm
-	./$(BUILD)/preview/preview_dump $(BUILD)/preview
-	python3 tools/preview/render_preview.py $(BUILD)/preview
+	$(HOST_CC) $(HOST_CFLAGS) -Itools/preview $(PREVIEW_SRCS) -o $(BUILD)/preview/preview_dump -pthread -lm
+	./$(BUILD)/preview/preview_dump $(BUILD)/preview $(PREVIEW_ONLY)
+	python3 tools/preview/render_preview.py $(BUILD)/preview $(PREVIEW_ARGS)
 
 clean:
 	rm -rf $(BUILD)

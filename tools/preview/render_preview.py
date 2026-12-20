@@ -1,62 +1,56 @@
 #!/usr/bin/env python3
-"""Rasterises tools/preview dumps into PNGs (flat-shaded triangles, PIL text) for a quick look at
-the UI on a PC. It is an approximation of what Xenos draws, for layout and colour review only."""
+"""Converts tools/preview's PPM frames to PNG and builds side-by-side comparison sheets against the
+reference renders in ui_concepts/ (ui_blades).
+
+    python3 tools/preview/render_preview.py build/preview [--docs]
+
+--docs also copies the light/dark screen PNGs into docs/preview/ for the README table.
+"""
 import glob
 import os
+import shutil
 import sys
 
-import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image
 
-W, H = 1280, 720
-
-
-def rasterise(path, out):
-    img = np.zeros((H, W, 3), np.float32)
-    texts = []
-    for line in open(path, encoding="latin-1"):
-        if line.startswith("T "):
-            v = list(map(float, line.split()[1:]))
-            xs = [(v[0] + 1) * W / 2, (v[2] + 1) * W / 2, (v[4] + 1) * W / 2]
-            ys = [(1 - v[1]) * H / 2, (1 - v[3]) * H / 2, (1 - v[5]) * H / 2]
-            r, g, b, a = v[6:10]
-            x0, x1 = max(int(min(xs)), 0), min(int(max(xs)) + 1, W)
-            y0, y1 = max(int(min(ys)), 0), min(int(max(ys)) + 1, H)
-            if x0 >= x1 or y0 >= y1 or a <= 0:
-                continue
-            px, py = np.meshgrid(np.arange(x0, x1) + 0.5, np.arange(y0, y1) + 0.5)
-            d = (ys[1] - ys[2]) * (xs[0] - xs[2]) + (xs[2] - xs[1]) * (ys[0] - ys[2])
-            if abs(d) < 1e-9:
-                continue
-            l0 = ((ys[1] - ys[2]) * (px - xs[2]) + (xs[2] - xs[1]) * (py - ys[2])) / d
-            l1 = ((ys[2] - ys[0]) * (px - xs[2]) + (xs[0] - xs[2]) * (py - ys[2])) / d
-            m = (l0 >= 0) & (l1 >= 0) & (l0 + l1 <= 1)
-            region = img[y0:y1, x0:x1]
-            region[m] = region[m] * (1 - a) + np.array([r, g, b], np.float32) * a
-        elif line.startswith("S "):
-            parts = line.rstrip("\n").split(" ", 8)
-            texts.append((float(parts[1]), float(parts[2]), int(parts[3]),
-                          tuple(float(c) for c in parts[4:8]), parts[8].replace("\x1f", "\n")))
-    out_img = Image.fromarray((np.clip(img, 0, 1) * 255).astype(np.uint8)).convert("RGBA")
-    layer = Image.new("RGBA", out_img.size)
-    draw = ImageDraw.Draw(layer)
-    fonts = {}
-    for x, y, scale, (r, g, b, a), s in texts:
-        if scale not in fonts:
-            try:
-                fonts[scale] = ImageFont.truetype("DejaVuSansMono.ttf", 16 * scale)
-            except OSError:
-                fonts[scale] = ImageFont.load_default()
-        draw.multiline_text((x, y), s, font=fonts[scale], spacing=4 * scale,
-                            fill=(int(r * 255), int(g * 255), int(b * 255), int(a * 255)))
-    Image.alpha_composite(out_img, layer).convert("RGB").save(out)
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+REFS = {
+    "01_sequencer": "01_SEQUENCER_BLADE.png",
+    "02_crate_digger": "02_CRATE_DIGGER_BLADE.png",
+    "03_song_player": "03_SONG_PLAYER_RIPPER_BLADE.png",
+    "04_drum_synths": "04_DRUM_SYNTHS_BLADE.png",
+    "05_arranger": "05_ARRANGER_BLADE.png",
+    "06_community_hub": "06_SYNTH_RACK_BLADE_v1.png",
+    "08_synth_rack": "08_QUICK_MENU_UNDO_REDO_v1.png",
+    "09_community": "09_QUICK_MENU_UNDO_REDO_v2.png",
+    "11_quick_menu": ("10_COMMUNITY_BLADE_v2.png", "11_BACKGROUND_EXTRACTION_TOAST_AND_QUICK_MENU.png"),
+    "12_media_vault": "12_MEDIA_VAULT_LAUNCHER_BLADE.png",
+}
 
 
 def main():
-    folder = sys.argv[1] if len(sys.argv) > 1 else "."
-    for path in sorted(glob.glob(os.path.join(folder, "*.txt"))):
-        rasterise(path, path[:-4] + ".png")
-        print(path[:-4] + ".png")
+    out = sys.argv[1] if len(sys.argv) > 1 else "build/preview"
+    docs = "--docs" in sys.argv
+    for ppm in sorted(glob.glob(os.path.join(out, "*.ppm"))):
+        png = ppm[:-4] + ".png"
+        img = Image.open(ppm).convert("RGB")
+        img.save(png)
+        base = os.path.basename(ppm)[:-4]
+        name, theme = base.rsplit("_", 1)
+        ref = REFS.get(name)
+        if isinstance(ref, tuple):  # (light reference, dark reference)
+            ref = ref[1] if theme == "dark" else ref[0]
+        if ref and os.path.exists(os.path.join(ROOT, "ui_concepts", ref)):
+            r = Image.open(os.path.join(ROOT, "ui_concepts", ref)).convert("RGB").resize((1280, 720), Image.LANCZOS)
+            sheet = Image.new("RGB", (1280, 1440))
+            sheet.paste(r, (0, 0))
+            sheet.paste(img, (0, 720))
+            sheet.save(os.path.join(out, f"compare_{base}.png"))
+        if docs:
+            os.makedirs(os.path.join(ROOT, "docs", "preview"), exist_ok=True)
+            shutil.copy(png, os.path.join(ROOT, "docs", "preview", os.path.basename(png)))
+        os.remove(ppm)
+    print(f"previews in {out}/")
 
 
 if __name__ == "__main__":

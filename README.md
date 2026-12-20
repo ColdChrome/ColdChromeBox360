@@ -14,36 +14,59 @@ Visual targets are in [`ui_concepts/`](ui_concepts) (12 reference renders) and m
 
 | Phase | Scope | State |
 |---|---|---|
-| 1 | Toolchain, big-endian macros, logging, Core 1 48 kHz audio thread + SPSC rings, XInput, 720p dual-theme renderer | **Done** (builds; awaiting first console run) |
-| 2 | 960 PPQN swing clock, 808/909 DSP, Poly Keys, Acid/Sub Bass, Lead/Arp, 8x16 sequencer playback | Next |
-| 3 | 64-bit theory seed engine, Genre Profiles, Energy, Vibe FX, 64-step Undo/Redo + Quick Menu | |
-| 4 | Crate Digger scanner (.xex/GOD/.xbe/.xwb/ADPCM), Time Stretch & Chop Lab, File Browser | |
-| 5 | Core 2 disc ripper, extraction toast, Media Vault launcher, Trigger-Reverse movie sampler, scraper | |
-| 6 | Song Chain Arranger, .x360g/.x360gb, Master/Stem WAV bounce, KB/mouse + modern pads, PermaLAN MIDI, Community | |
+| 1 | Toolchain, big-endian macros, logging, Core 1 48 kHz audio thread + SPSC rings, XInput, 720p dual-theme renderer | **Done** (booted on a console) |
+| 2 | 960 PPQN swing clock, 808/909 DSP, Poly Keys, Acid/Sub Bass, Lead/Arp, 8x16 sequencer playback | **Done** (awaiting console test) |
+| 3 | 64-bit theory seed engine, Genre Profiles, Energy, Vibe FX, 64-step Undo/Redo + Quick Menu | **Done** (awaiting console test) |
+| 4 | Crate Digger scanner (.xex/GOD/.xbe/.xwb/ADPCM), Time Stretch & Chop Lab, File Browser | In progress |
+| 5 | Core 2 disc ripper, extraction toast, Media Vault launcher, Trigger-Reverse movie sampler, scraper | UI done; back end next |
+| 6 | Song Chain Arranger, .x360g/.x360gb, Master/Stem WAV bounce, KB/mouse + modern pads, PermaLAN MIDI, Community | Arranger playback and UI done; rest next |
 
-What Phase 1 does on the console:
+Diagnostics and `PASS:` / `FAIL:` self-checks go to `game:\coldchromebox360.log`. The controls are
+listed in the table further down.
 
-- Boots with the xsdk logo, opens Xenos at 1280x720, paced to vblank (60 FPS).
-- Draws the Blades shell: curved colour blade tabs, chrome header with live stereo VU, Vista glass
-  content panel, controller legend; **LB / RB** slide between the six blades with the spec's
-  `t * (2 - t)` ease.
-- **Light "Vista Crystal Chrome"** and **Dark "Obsidian Chrome / Studio Night"** themes,
-  crossfaded live with **RS (right stick click)** (moves to the Quick Menu in Phase 3).
-- Sequencer blade: 8 tracks x 16 steps with the demo French House pattern. **D-pad** moves,
-  **A** toggles a step and auditions it, **X** auditions the column, **B** is Panic.
-- Core 1 audio: a feeder thread on hardware thread 2 renders 256-sample blocks at 48 kHz,
-  quantised to 16-bit stereo, into xsdk's audio driver. **Hold LT** for a 440 Hz test tone.
-- **Back + Start** exits. Diagnostics and `PASS:` / `FAIL:` self-checks go to
-  `game:\coldchromebox360.log`.
+## The Blades UI, rendered on a PC
 
-## Phase 1 UI, rendered on a PC
+`make preview` runs the real UI code on the host and rasterises exactly the triangles it would send
+to Xenos, one frame per screen and theme, plus mid-animation frames, and writes side-by-side sheets
+against the references (`build/preview/compare_*.png`). `make preview PREVIEW_ARGS=--docs` refreshes
+the images below. The renders' file names don't all match their contents; the reference column names
+the picture each screen is matched to.
 
-`make preview` runs the real UI code on the host and rasterises what it would send to Xenos
-(flat-shaded approximation; the console interpolates gradients smoothly):
+| Screen | Reference | Vista Crystal Chrome (light) | Obsidian Chrome / Studio Night (dark) |
+|---|---|---|---|
+| 01 Sequencer | 01_SEQUENCER_BLADE.png | ![light](docs/preview/01_sequencer_light.png) | ![dark](docs/preview/01_sequencer_dark.png) |
+| 02 Crate Digger | 02_CRATE_DIGGER_BLADE.png | ![light](docs/preview/02_crate_digger_light.png) | ![dark](docs/preview/02_crate_digger_dark.png) |
+| 03 Song Player / Ripper | 03_SONG_PLAYER_RIPPER_BLADE.png | ![light](docs/preview/03_song_player_light.png) | ![dark](docs/preview/03_song_player_dark.png) |
+| 04 Drum Synths | 04_DRUM_SYNTHS_BLADE.png | ![light](docs/preview/04_drum_synths_light.png) | ![dark](docs/preview/04_drum_synths_dark.png) |
+| 05 Arranger | 05_ARRANGER_BLADE.png | ![light](docs/preview/05_arranger_light.png) | ![dark](docs/preview/05_arranger_dark.png) |
+| Synth Rack (LS click on Drum Synths) | 08_QUICK_MENU_UNDO_REDO_v1.png | ![light](docs/preview/08_synth_rack_light.png) | ![dark](docs/preview/08_synth_rack_dark.png) |
+| Community feed | 09_QUICK_MENU_UNDO_REDO_v2.png | ![light](docs/preview/09_community_light.png) | ![dark](docs/preview/09_community_dark.png) |
+| Producer hub (LS click on Community) | 06_SYNTH_RACK_BLADE_v1.png | ![light](docs/preview/06_community_hub_light.png) | ![dark](docs/preview/06_community_hub_dark.png) |
+| Quick Menu (Back) + extraction toast | 10 (light) / 11 (dark) | ![light](docs/preview/11_quick_menu_light.png) | ![dark](docs/preview/11_quick_menu_dark.png) |
+| Media Vault (Start) | 12_MEDIA_VAULT_LAUNCHER_BLADE.png | ![light](docs/preview/12_media_vault_light.png) | ![dark](docs/preview/12_media_vault_dark.png) |
+| Motion: RB slide, mid-way | video_refs/01 | ![light](docs/preview/motion_rb_slide_light.png) | ![dark](docs/preview/motion_rb_slide_dark.png) |
+| Motion: LB chrome sweep, mid-way | video_refs/01 | ![light](docs/preview/motion_lb_sweep_light.png) | ![dark](docs/preview/motion_lb_sweep_dark.png) |
+| Motion: Quick Menu pop-out | video_refs/02 | ![light](docs/preview/motion_qm_pop_light.png) | ![dark](docs/preview/motion_qm_pop_dark.png) |
+| Motion: Media Vault door swing | video_refs/03 | ![light](docs/preview/motion_vault_swing_light.png) | ![dark](docs/preview/motion_vault_swing_dark.png) |
 
-| Vista Crystal Chrome (light) | Obsidian Chrome / Studio Night (dark) |
+### Controls
+
+| Input | Action |
 |---|---|
-| ![light](docs/preview/sequencer_light.png) | ![dark](docs/preview/sequencer_dark.png) |
+| LB / RB | Previous / next blade (RB slides, LB sweeps); in the Media Vault, previous / next category |
+| LS click | Sub-view: Drum Synths <-> Synth Rack, Community feed <-> Producer hub |
+| RS click | Play / Pause (on the Arranger: plays the song chain from the selected block) |
+| B | Stop if playing, otherwise back to the Sequencer; closes overlays |
+| Back (Select) | Quick Menu: Undo, Redo, Copy / Paste Pattern, Quick Save (.x360g), Reset Track, Panic, Toggle Theme |
+| Start | Media Vault launcher |
+| Hold Back + Start | Exit |
+| D-pad, A | Move, toggle a step (Sequencer) / select (other blades and menus) |
+| Hold A + left stick | Edit the step's velocity (up / down) and pitch (left / right) |
+| X / Y (Sequencer) | Reroll the theory seed / open the Crate Digger |
+| LT / RT (Sequencer) | Live mute of the cursor track / fill; both together stutter |
+| Sticks (Sequencer) | Macros: filter cutoff + resonance (left), delay mix + sidechain pump (right) |
+
+Each blade's footer shows its own A / X / Y / trigger jobs, as in the references.
 
 ## Building
 

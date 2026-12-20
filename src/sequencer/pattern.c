@@ -49,3 +49,36 @@ void cc_pattern_load_demo(cc_pattern_t *p)
 			p->steps[t][s].velocity = c == 'x' ? 127 : c == 'o' ? 100 : 0;
 		}
 }
+
+uint32_t cc_pattern_length(const cc_pattern_t *p)
+{
+	const uint32_t len = p->length;
+	if (len == 0 || len > CC_STEPS_MAX)
+		return CC_STEPS_PER_PAGE;
+	return (len + CC_STEPS_PER_PAGE - 1) / CC_STEPS_PER_PAGE * CC_STEPS_PER_PAGE;
+}
+
+void cc_pattern_set_length(cc_pattern_t *p, uint32_t steps)
+{
+	if (steps < CC_STEPS_PER_PAGE)
+		steps = CC_STEPS_PER_PAGE;
+	if (steps > CC_STEPS_MAX)
+		steps = CC_STEPS_MAX;
+	p->length = (uint8_t)((steps + CC_STEPS_PER_PAGE - 1) / CC_STEPS_PER_PAGE * CC_STEPS_PER_PAGE);
+}
+
+void cc_pattern_clear_track(cc_pattern_t *p, uint32_t track)
+{
+	if (track < CC_TRACKS)
+		memset(p->steps[track], 0, sizeof p->steps[track]);
+}
+
+void cc_pattern_copy_bar(cc_pattern_t *p, uint32_t from_bar, uint32_t to_bar)
+{
+	const uint32_t bars = CC_STEPS_MAX / CC_STEPS_PER_PAGE;
+	if (from_bar >= bars || to_bar >= bars || from_bar == to_bar)
+		return;
+	for (uint32_t t = 0; t < CC_TRACKS; t++)
+		memcpy(&p->steps[t][to_bar * CC_STEPS_PER_PAGE], &p->steps[t][from_bar * CC_STEPS_PER_PAGE],
+			CC_STEPS_PER_PAGE * sizeof(cc_step_t));
+}

@@ -197,73 +197,85 @@ static void test_pools(void)
 }
 
 // --- Audio ------------------------------------------------------------------------------------
+// (The instrument/engine suite is tests/host/test_dsp_audio.c; these cover the Phase 1 contract
+// on the Phase 2 engine: silence, test tone, panic, auditions, parameter clamps, meter, and the
+// feeder path under the allocation trap.)
 void cc_audio_host_process_block(uint32_t block_index);
 
 static void test_audio_engine(void)
 {
-	static cc_audio_engine_t e; // static: engines live in pools, never on small stacks
+	static cc_engine_t e; // static: engines live in pools, never on small stacks
+	static cc_song_t song;
 	static int16_t out[CC_AUDIO_BLOCK * 2];
-	cc_audio_tables_init();
-	cc_audio_engine_init(&e);
-	cc_audio_engine_render_s16(&e, out, CC_AUDIO_BLOCK);
+	cc_song_init_default(&song);
+	cc_engine_init(&e);
+	cc_engine_render(&e, &song, CC_AUDIO_BLOCK, out, NULL);
 	bool silent = true;
 	for (int i = 0; i < CC_AUDIO_BLOCK * 2; i++)
 		silent = silent && out[i] == 0;
 	EXPECT(silent);
 
-	// Test tone: 440 Hz at -12 dBFS * master 0.8 -> peak ~0.2 FS; ~2.35 cycles per block.
+	// Test tone: 440 Hz at -12 dBFS after the master section -> peak 0.25 FS; stereo identical.
 	const cc_audio_cmd_t tone = { .type = CC_AUDIO_CMD_TEST_TONE, .value = 1.0f };
-	cc_audio_engine_command(&e, &tone);
+	cc_engine_command(&e, &tone);
 	int crossings = 0;
 	int16_t peak = 0;
+	bool identical = true;
 	for (int b = 0; b < 375; b++) { // 2 s
-		cc_audio_engine_render_s16(&e, out, CC_AUDIO_BLOCK);
+		cc_engine_render(&e, &song, CC_AUDIO_BLOCK, out, NULL);
 		for (int i = 1; i < CC_AUDIO_BLOCK; i++) {
 			if (out[2 * (i - 1)] < 0 && out[2 * i] >= 0)
 				crossings++;
 			if (out[2 * i] > peak)
 				peak = out[2 * i];
-			if (out[2 * i] != out[2 * i + 1])
-				silent = false; // reuse as "stereo identical" flag below
+			identical = identical && out[2 * i] == out[2 * i + 1];
 		}
 	}
 	EXPECT(crossings >= 878 && crossings <= 882); // 440 Hz over 2 s, minus block-boundary misses
-	EXPECT(peak > 6400 && peak < 6700);           // 0.25 * 0.8 * 32767 = 6553
+	EXPECT(peak > 8100 && peak < 8250);           // 0.25 * 32767 = 8192
+	EXPECT(identical);
 
 	// Panic silences immediately.
 	const cc_audio_cmd_t panic = { .type = CC_AUDIO_CMD_PANIC };
-	cc_audio_engine_command(&e, &panic);
-	cc_audio_engine_render_s16(&e, out, CC_AUDIO_BLOCK);
+	cc_engine_command(&e, &panic);
+	cc_engine_render(&e, &song, CC_AUDIO_BLOCK, out, NULL);
 	EXPECT(out[0] == 0 && out[CC_AUDIO_BLOCK] == 0);
 
-	// Notes decay and free their voices; stealing caps at the voice count.
+	// Auditions on every track allocate voices, stay within the voice budget, and all decay
+	// and free themselves (the melodic auditions hold for 0.35 s, then release).
 	for (int n = 0; n < CC_AUDIO_MAX_VOICES + 5; n++) {
 		const cc_audio_cmd_t on = { .type = CC_AUDIO_CMD_NOTE_ON, .track = (uint8_t)(n & 7), .note = (uint8_t)(48 + n),
 			.velocity = 100 };
-		cc_audio_engine_command(&e, &on);
+		cc_engine_command(&e, &on);
 	}
-	EXPECT(cc_audio_engine_active_voices(&e) == CC_AUDIO_MAX_VOICES);
-	for (int b = 0; b < 200; b++) // ~1 s > 0.35 s decay to -60 dB and the 1e-4 cut-off
-		cc_audio_engine_render_s16(&e, out, CC_AUDIO_BLOCK);
-	EXPECT(cc_audio_engine_active_voices(&e) == 0);
+	cc_engine_render(&e, &song, CC_AUDIO_BLOCK, out, NULL);
+	const uint32_t voices = cc_engine_active_voices(&e);
+	EXPECT(voices >= 8 && voices <= CC_AUDIO_MAX_VOICES);
+	for (int b = 0; b < 1200; b++) // 6.4 s: longer than every default decay and release
+		cc_engine_render(&e, &song, CC_AUDIO_BLOCK, out, NULL);
+	EXPECT(cc_engine_active_voices(&e) == 0);
 
-	// Parameters clamp; NaN is ignored.
+	// Parameters clamp; NaN is ignored; unknown parameters are harmless.
 	const cc_audio_cmd_t gain = { .type = CC_AUDIO_CMD_SET_PARAM, .param = CC_AUDIO_PARAM_MASTER_GAIN, .value = 99.0f };
-	cc_audio_engine_command(&e, &gain);
-	EXPECT(e.params[CC_AUDIO_PARAM_MASTER_GAIN] == 1.5f);
+	cc_engine_command(&e, &gain);
+	EXPECT(e.output_gain == 1.5f);
 	const cc_audio_cmd_t nan = { .type = CC_AUDIO_CMD_SET_PARAM, .param = CC_AUDIO_PARAM_MASTER_GAIN, .value = NAN };
-	cc_audio_engine_command(&e, &nan);
-	EXPECT(e.params[CC_AUDIO_PARAM_MASTER_GAIN] == 1.5f);
+	cc_engine_command(&e, &nan);
+	EXPECT(e.output_gain == 1.5f);
 	const cc_audio_cmd_t bad = { .type = CC_AUDIO_CMD_SET_PARAM, .param = 200, .value = 1.0f };
-	cc_audio_engine_command(&e, &bad); // must not write out of bounds
+	cc_engine_command(&e, &bad); // must not write out of bounds
 
 	// Clipping is counted, and samples stay on the rails.
 	e.clipped_samples = 0;
-	for (int n = 0; n < CC_AUDIO_MAX_VOICES; n++) {
-		const cc_audio_cmd_t on = { .type = CC_AUDIO_CMD_NOTE_ON, .track = 3, .note = 60, .velocity = 127 };
-		cc_audio_engine_command(&e, &on);
+	song.master_volume = 1.5f;
+	for (int t = 0; t < CC_TRACKS; t++)
+		song.tracks[t].volume = 1.5f;
+	for (int t = 0; t < 5; t++) {
+		const cc_audio_cmd_t on = { .type = CC_AUDIO_CMD_NOTE_ON, .track = (uint8_t)t, .note = 36, .velocity = 127 };
+		cc_engine_command(&e, &on);
 	}
-	cc_audio_engine_render_s16(&e, out, CC_AUDIO_BLOCK);
+	cc_engine_render(&e, &song, CC_AUDIO_BLOCK, out, NULL);
+	cc_engine_render(&e, &song, CC_AUDIO_BLOCK, out, NULL);
 	EXPECT(e.clipped_samples > 0);
 
 	// Meter.
@@ -285,15 +297,23 @@ static void test_audio_zero_alloc(void)
 	// Warm up once (first-touch of statics), then count.
 	cc_audio_host_process_block(0);
 	const unsigned long before = __atomic_load_n(&g_allocs, __ATOMIC_RELAXED);
-	cc_audio_meter_t m;
+	static cc_audio_meter_t m;
 	for (uint32_t b = 1; b <= 20000; b++) { // ~107 s of audio
 		if (b % 3 == 0)
 			cc_audio_note_on((uint8_t)(b & 7), (uint8_t)(36 + b % 48), (uint8_t)(1 + b % 127));
+		if (b % 7 == 0)
+			cc_audio_note_off((uint8_t)(b & 7), (uint8_t)(36 + (b - 4) % 48));
 		if (b % 97 == 0)
-			cc_audio_set_param(CC_AUDIO_PARAM_PREVIEW_WAVE, (float)(b % 4));
-		if (b % 1000 == 0) {
-			const cc_audio_cmd_t tone = { .type = CC_AUDIO_CMD_TEST_TONE, .value = (float)((b / 1000) & 1) };
-			cc_audio_send(&tone);
+			cc_audio_set_param(CC_AUDIO_PARAM_MASTER_GAIN, (float)(b % 4) * 0.4f);
+		if (b % 1000 == 0)
+			cc_audio_test_tone(((b / 1000) & 1) != 0);
+		if (b % 2500 == 0)
+			cc_audio_play((cc_play_mode_t)(1 + (b / 2500) % 2), 0);
+		if (b % 3300 == 0)
+			cc_audio_stop();
+		if (b % 1700 == 0) {
+			const cc_live_t live = { .mute_mask = (uint8_t)b, .stutter = (uint8_t)(b % 5), .fill = (uint8_t)(b & 1) };
+			cc_audio_set_live(&live);
 		}
 		if (b % 5000 == 0)
 			cc_audio_panic();
@@ -306,7 +326,7 @@ static void test_audio_zero_alloc(void)
 		fprintf(stderr, "  audio path made %lu heap calls\n", after - before);
 	EXPECT(m.blocks_rendered == 20000);
 	EXPECT(m.meter_dropped == 0);
-	cc_audio_stop();
+	cc_audio_shutdown();
 }
 
 // --- Input ------------------------------------------------------------------------------------
@@ -385,7 +405,7 @@ static void test_blades_frame(void)
 	static cc_ui_t ui;
 	cc_theme_init(CC_THEME_LIGHT);
 	cc_blades_init(&ui);
-	EXPECT(ui.current == CC_BLADE_SEQUENCER);
+	EXPECT(ui.view == CC_VIEW_SEQUENCER);
 	cc_pad_state_t pad;
 	memset(&pad, 0, sizeof pad);
 	cc_xinput_raw_t raw;
@@ -393,25 +413,30 @@ static void test_blades_frame(void)
 	raw.buttons = 0x0200; // RB
 	cc_pad_apply_xinput(&pad, &raw, true);
 	cc_blades_input(&ui, &pad);
-	EXPECT(ui.current == CC_BLADE_DRUM_SYNTHS && ui.slide_t == 0.0f);
-	cc_blades_update(&ui, 1.0f, NULL);
-	EXPECT(ui.slide_t == 1.0f);
+	EXPECT(ui.view == CC_VIEW_DRUM_SYNTHS && ui.trans_t == 0.0f);
+	cc_blades_update(&ui, 2.0f, NULL);
+	EXPECT(ui.trans_t == 1.0f);
+	raw.buttons = 0;
+	cc_pad_apply_xinput(&pad, &raw, true);
+	cc_blades_input(&ui, &pad);
 	raw.buttons = 0x0100; // LB
 	cc_pad_apply_xinput(&pad, &raw, true);
 	cc_blades_input(&ui, &pad);
-	EXPECT(ui.current == CC_BLADE_SEQUENCER);
+	EXPECT(ui.view == CC_VIEW_SEQUENCER);
 	for (int theme = 0; theme < 2; theme++) {
 		cc_theme_init(theme ? CC_THEME_DARK : CC_THEME_LIGHT);
-		for (int b = 0; b < CC_BLADE_COUNT; b++) {
-			ui.current = (cc_blade_id_t)b;
-			ui.slide_t = 0.5f;
+		for (int v = 0; v < CC_VIEW_COUNT; v++) {
+			cc_blades_show(&ui, (cc_view_t)v);
+			ui.prev_view = (cc_view_t)((v + 1) % CC_VIEW_COUNT);
+			ui.transition = CC_TRANS_SLIDE;
+			ui.trans_t = 0.5f;
 			cc_r_begin_frame(CC_SCREEN_W, CC_SCREEN_H);
 			cc_blades_draw(&ui);
 			cc_r_end_frame();
 			const cc_r_stats_t *st = cc_r_stats();
 			EXPECT(st->overflows == 0);
 			EXPECT(st->vertices > 1000 && st->vertices < CC_R_MAX_VERTICES);
-			EXPECT(st->text_draws > 20);
+			EXPECT(st->glyphs > 20);
 		}
 	}
 	// Exit chord.

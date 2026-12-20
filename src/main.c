@@ -112,6 +112,8 @@ int main(void)
 
 	cc_input_init();
 	cc_theme_init(CC_THEME_LIGHT);
+	// The UI owns the song: cc_blades_init builds the default song and primes the Core 1 exchange
+	// (cc_song_exchange_init) before the first block reads it.
 	static cc_ui_t ui;
 	cc_blades_init(&ui);
 	cc_pools_log_usage();
@@ -163,7 +165,7 @@ int main(void)
 		}
 	}
 
-	cc_audio_stop();
+	cc_audio_shutdown();
 	xsdk_present_close();
 	cc_r_shutdown();
 	xsdk_text_close();
