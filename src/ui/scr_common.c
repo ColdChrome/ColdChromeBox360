@@ -435,9 +435,30 @@ static const ui_legend_t k_foot_hub[] = {
 
 #undef L
 
+typedef struct {
+	const cc_ui_t *ui;
+	cc_view_t view;
+} footer_ctx_t;
+
+static void footer_draw(const cc_ui_t *ui, cc_view_t view);
+
+static void footer_block(const void *ctx)
+{
+	const footer_ctx_t *c = ctx;
+	footer_draw(c->ui, c->view);
+}
+
+// The footer is static per view and mode (legends, bars, the version plate): a cached block.
 void scr_footer_draw(const cc_ui_t *ui, cc_view_t view)
 {
-	(void)ui;
+	const float key[5] = { 3.0f, (float)view, ui->crate_net ? 1.0f : 0.0f, ui->movie_mode ? 1.0f : 0.0f,
+		ui->song_net ? 1.0f : 0.0f };
+	const footer_ctx_t c = { ui, view };
+	ui_cached(key, 5, footer_block, &c);
+}
+
+static void footer_draw(const cc_ui_t *ui, cc_view_t view)
+{
 	const cc_theme_t *t = cc_theme();
 	const cc_color_t ink = t->footer_text, sh = t->text_shadow;
 	switch (view) {

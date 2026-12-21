@@ -72,6 +72,39 @@ static uint32_t first_row(const cc_ui_t *ui)
 	return f > QM_ROWS - QM_VISIBLE ? QM_ROWS - QM_VISIBLE : f;
 }
 
+
+// Quick Save on the storage worker (ui_io_start): the song is snapshotted now, the file written there.
+static cc_song_t g_qs_song;
+static char g_qs_path[96];
+static bool g_qs_ok;
+
+static void quick_save_run(void)
+{
+	g_qs_path[0] = 0;
+	g_qs_ok = cc_ui_quick_save(&g_qs_song, g_qs_path, sizeof g_qs_path);
+}
+
+static void quick_save_done(cc_ui_t *ui)
+{
+	char msg[128];
+	if (g_qs_ok)
+		snprintf(msg, sizeof msg, "Saved %s", g_qs_path);
+	else
+		snprintf(msg, sizeof msg, "Quick Save failed: %s", g_qs_path);
+	ui_set_status(ui, msg);
+}
+
+static void quick_save_start(cc_ui_t *ui)
+{
+	if (ui_io_busy()) {
+		ui_set_status(ui, "Busy - a save or load is still running");
+		return;
+	}
+	g_qs_song = ui->song;
+	ui_set_status(ui, "Saving...");
+	ui_io_start(ui, quick_save_run, quick_save_done);
+}
+
 static const char *row_label(const cc_ui_t *ui, uint32_t row, char *buf, size_t n, bool light)
 {
 	switch (row) {
@@ -177,16 +210,9 @@ static void execute(cc_ui_t *ui, uint32_t row)
 	case CC_QM_COPY_PASTE:
 		ui_copy_paste(ui);
 		break;
-	case CC_QM_QUICK_SAVE: {
-		char path[96] = "";
-		char msg[128];
-		if (cc_ui_quick_save(&ui->song, path, sizeof path))
-			snprintf(msg, sizeof msg, "Saved %s", path);
-		else
-			snprintf(msg, sizeof msg, "Quick Save failed: %s", path);
-		ui_set_status(ui, msg);
+	case CC_QM_QUICK_SAVE:
+		quick_save_start(ui);
 		break;
-	}
 	case CC_QM_SHARE:
 		ui_share_toggle(ui, -1);
 		break;

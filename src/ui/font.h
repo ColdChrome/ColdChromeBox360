@@ -49,6 +49,10 @@ float cc_txt_sh(cc_font_id_t font, float x, float y, cc_color_t color, cc_color_
 float cc_text_width(cc_font_id_t font, float tracking, const char *utf8);
 float cc_text_cap(cc_font_id_t font);       // cap height, px
 float cc_text_line(cc_font_id_t font);      // line advance, px
+// Glyph run cache (font.c): lifetime hits, recordings and arena resets; reset drops every run
+// (tests, and a theme or font change would call it).
+void cc_text_cache_stats(uint32_t *hits, uint32_t *records, uint32_t *resets);
+void cc_text_cache_reset(void);
 // Draws a printf-formatted string (static buffer; Core 0 only).
 float cc_txtf(cc_font_id_t font, float x, float y, cc_color_t color, const char *fmt, ...)
 	__attribute__((format(printf, 5, 6)));

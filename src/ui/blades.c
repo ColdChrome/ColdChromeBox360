@@ -1,15 +1,13 @@
 // ColdChromeBox360 - Blades dashboard shell (ui_blades): navigation, input routing, transitions,
 // meters, the frame's draw order, and the editing actions every screen and the Quick Menu share.
 //
-// Motion timings come from video_refs/ (24 fps frame numbers):
-//   RB  01_*.mp4 frames 62-84: the new blade's content enters from ~700 px right while the old one
-//       leaves left; position follows an ease-in-out quad (2t^2 / 1 - 2(1-t)^2) over 0.92 s.
-//   LB  01_*.mp4 frames 136-163: a glossy chrome band sweeps left to right across the content,
-//       the new screen revealed behind it, the tab fan re-ordering in step (1.1 s).
-//   Back 01_*.mp4 frames 197-211: the Quick Menu grows out of the active tab's corner from ~0.35
-//       scale while fading in (0.55 s).
-//   Start 03_*.mp4 frames 40-68: the Media Vault swings in from the right edge like a door, then the
-//       page behind it darkens (1.15 s).
+// Motion: the shapes come from video_refs/ (24 fps frame numbers) - RB 01_*.mp4 frames 62-84: the
+// new blade's content enters from ~700 px right while the old one leaves left; LB frames 136-163: a
+// glossy chrome band sweeps left to right, the new screen revealed behind it, the tab fan
+// re-ordering in step; Back frames 197-211: the Quick Menu grows out of the active tab's corner from
+// ~0.35 scale while fading in; Start 03_*.mp4 frames 40-68: the Media Vault swings in from the right
+// edge like a door. The durations are the dashboard's, not the videos' (blades.h): every move is a
+// cubic ease-out of 0.14-0.32 s advanced by measured frame time, so a late frame never slows it.
 #include "blades.h"
 
 #include <math.h>
@@ -20,6 +18,8 @@
 #include "../sequencer/history.h"
 #include "../sequencer/theory.h"
 #include "../storage/project.h"
+#include "../storage/worker.h"
+#include "perf_hud.h"
 #include "ui_internal.h"
 
 static const char *const k_blade_names[CC_BLADE_COUNT] = {
@@ -71,7 +71,9 @@ void ui_set_status(cc_ui_t *ui, const char *text)
 {
 	snprintf(ui->status, sizeof ui->status, "%s", text);
 	ui->status_t = 3.0f;
-	CC_LOGI("ui", "%s", text);
+	// Debug level: every log line is a synchronous NtWriteFile under a lock the workers share, which
+	// on Core 0 would hold up the frame the button was pressed in.
+	CC_LOGD("ui", "%s", text);
 }
 
 void ui_publish(cc_ui_t *ui)
@@ -306,6 +308,71 @@ bool cc_ui_quick_save(const cc_song_t *song, char *path_out, uint32_t path_size)
 	return ok;
 }
 
+// --- File I/O off Core 0 ---------------------------------------------------------------------------------
+
+static ui_io_run_t g_io_run;
+static ui_io_done_t g_io_done;
+static bool g_io_active;
+static bool g_io_async;
+static uint32_t g_io_finished; // worker -> Core 0 (release / acquire)
+
+static void io_job(void *ctx)
+{
+	(void)ctx;
+	g_io_run();
+	__atomic_store_n(&g_io_finished, 1u, __ATOMIC_RELEASE);
+}
+
+bool ui_io_busy(void)
+{
+	return g_io_active;
+}
+
+bool ui_io_on_worker(void)
+{
+	return g_io_async;
+}
+
+void ui_io_poll(cc_ui_t *ui)
+{
+	if (!g_io_active || !__atomic_load_n(&g_io_finished, __ATOMIC_ACQUIRE))
+		return;
+	g_io_active = false;
+	g_io_async = false;
+	g_io_done(ui);
+}
+
+bool ui_io_start(cc_ui_t *ui, ui_io_run_t run, ui_io_done_t done)
+{
+	if (g_io_active)
+		return false;
+	g_io_run = run;
+	g_io_done = done;
+	g_io_finished = 0;
+	g_io_active = true;
+	g_io_async = true;
+	if (!cc_worker_submit(cc_storage_worker(), io_job, NULL)) {
+		// No worker (start-up, host tests) or its queue is full: as before, right here.
+		g_io_async = false;
+		run();
+		g_io_finished = 1;
+	}
+	ui_io_poll(ui);
+	return true;
+}
+
+bool cc_blades_io_wait(cc_ui_t *ui, uint32_t timeout_ms)
+{
+	for (uint32_t waited = 0;; waited++) {
+		ui_io_poll(ui);
+		if (!g_io_active)
+			return true;
+		if (waited >= timeout_ms)
+			return false;
+		cc_thread_sleep_ms(1);
+	}
+}
+
 void ui_switch_view(cc_ui_t *ui, cc_view_t view, cc_transition_t how)
 {
 	if (view == ui->view || (unsigned)view >= CC_VIEW_COUNT)
@@ -329,6 +396,7 @@ void cc_blades_show(cc_ui_t *ui, cc_view_t view)
 void cc_blades_init(cc_ui_t *ui)
 {
 	memset(ui, 0, sizeof *ui);
+	ui->frame_dt = 1.0f / 60.0f;
 	ui->view = ui->prev_view = CC_VIEW_SEQUENCER;
 	ui->trans_t = 1.0f;
 	ui->qm_sel = CC_QM_UNDO;
@@ -500,7 +568,7 @@ static void shell_live(cc_ui_t *ui, const cc_pad_state_t *pad)
 
 static void shell_sticks(cc_ui_t *ui, const cc_pad_state_t *pad)
 {
-	const float dt = 1.0f / 60.0f;
+	const float dt = ui_rate_scale(ui) / 60.0f;
 	cc_song_t *s = &ui->song;
 	bool changed = false;
 	// Left stick: filter cutoff (x) and resonance (y), unless A is held for a step edit.
@@ -550,6 +618,15 @@ bool cc_blades_input(cc_ui_t *ui, const cc_pad_state_t *pad)
 		ui->chord_back = ui->chord_start = true;
 		if (pad->pressed & (CC_BTN_BACK | CC_BTN_START))
 			return true;
+	}
+	// Back held + right-stick click toggles the perf HUD (perf_hud.h). Like Back + Start, Back's
+	// release then opens nothing, and the click doesn't toggle play.
+	ui->perf_hud_toggled = false;
+	if (back && cc_pad_pressed(pad, CC_BTN_RS)) {
+		ui->chord_back = true;
+		ui->perf_hud_toggled = true;
+		cc_perf_hud_toggle();
+		return false;
 	}
 	if (pad->buttons & (CC_BTN_DPAD_UP | CC_BTN_DPAD_DOWN | CC_BTN_DPAD_LEFT | CC_BTN_DPAD_RIGHT | CC_BTN_A))
 		ui->cursor_idle = 0.0f;
@@ -661,8 +738,11 @@ void cc_blades_update(cc_ui_t *ui, float dt, const cc_audio_meter_t *meter)
 {
 	ui->time += dt;
 	ui->cursor_idle += dt;
+	ui_io_poll(ui); // a finished save / load / listing lands before this frame's screens
+	const uint64_t data_t0 = cc_perf_now();
 	cc_ui_data_tick(dt);
 	ui_peers_tick();
+	cc_perf_add(CC_PERF_DATA, cc_perf_now() - data_t0);
 	ui_modals_update(ui, dt);
 	scr_update(ui, dt);
 
@@ -676,8 +756,9 @@ void cc_blades_update(cc_ui_t *ui, float dt, const cc_audio_meter_t *meter)
 			ui->prev_view = ui->view;
 		}
 	}
-	ui->qm_t = approach_lin(ui->qm_t, ui->qm_open ? 1.0f : 0.0f, dt / (ui->qm_open ? CC_QM_POP_SECONDS : 0.3f));
-	ui->vault_t = approach_lin(ui->vault_t, ui->vault_open ? 1.0f : 0.0f, dt / (ui->vault_open ? CC_VAULT_SECONDS : 0.45f));
+	ui->qm_t = approach_lin(ui->qm_t, ui->qm_open ? 1.0f : 0.0f, dt / (ui->qm_open ? CC_QM_POP_SECONDS : CC_QM_CLOSE_SECONDS));
+	ui->vault_t = approach_lin(ui->vault_t, ui->vault_open ? 1.0f : 0.0f,
+		dt / (ui->vault_open ? CC_VAULT_SECONDS : CC_VAULT_CLOSE_SECONDS));
 	const bool extracting = cc_ui_data()->extraction.active;
 	if (ui->toast_hold > 0.0f)
 		ui->toast_hold -= dt;
@@ -790,20 +871,42 @@ static void draw_sweep_band(float x)
 	cc_r_poly(xy, 4, &g, x - w, 0, x + w, 0, 6.0f);
 }
 
+// Draw phases for the perf breakdown (perf_hud.h): each mark closes the phase that ran since the
+// previous one.
+static uint64_t g_mark;
+
+static void phase_mark(cc_perf_phase_t phase)
+{
+	const uint64_t now = cc_perf_now();
+	cc_perf_add(phase, now - g_mark);
+	g_mark = now;
+}
+
+static void draw_overlays(const cc_ui_t *ui)
+{
+	if (ui->vault_t > 0.0f)
+		vault_draw(ui);
+	if (ui->qm_t > 0.0f)
+		qm_draw(ui);
+	if (ui->toast_t > 0.0f)
+		toast_draw(ui);
+	cc_r_reset_layer();
+	ui_modals_draw(ui);
+	cc_perf_hud_draw();
+	phase_mark(CC_PERF_OVERLAY);
+}
+
 void cc_blades_draw(const cc_ui_t *ui)
 {
+	g_mark = cc_perf_now();
 	// A fully open Media Vault covers the screen: skip the page under it.
 	if (ui->vault_t >= 1.0f && ui->qm_t <= 0.0f) {
-		vault_draw(ui);
-		if (ui->toast_t > 0.0f)
-			toast_draw(ui);
-		cc_r_reset_layer();
-		ui_modals_draw(ui);
+		draw_overlays(ui);
 		return;
 	}
 
 	const bool moving = ui->transition != CC_TRANS_NONE && ui->trans_t < 1.0f && ui->prev_view != ui->view;
-	const float e = moving ? cc_ease_in_out(ui->trans_t) : 1.0f;
+	const float e = moving ? cc_blade_ease(ui->trans_t) : 1.0f;
 
 	// Backdrop (crossfaded when the two pages use different ones).
 	const ui_bg_t bg = scr_backdrop(ui->view);
@@ -813,9 +916,11 @@ void cc_blades_draw(const cc_ui_t *ui)
 		w_backdrop(scr_backdrop(ui->prev_view), ui->time);
 		cc_r_set_alpha(1.0f);
 	}
+	phase_mark(CC_PERF_BACKDROP);
 
 	// The tab fan sits under the pages: the header plates overlap its top (ui_concepts/01).
 	ui_tabs_draw(ui);
+	phase_mark(CC_PERF_TABS);
 
 	// Quick Menu: the page zooms toward the viewer and dims behind the menu (ui_concepts/11: x1.36
 	// about (560, 352), cells line up with the render; 10: a gentler x1.1).
@@ -853,6 +958,7 @@ void cc_blades_draw(const cc_ui_t *ui)
 		cc_r_pop_clip();
 		draw_sweep_band(bx);
 	}
+	phase_mark(CC_PERF_PAGE);
 
 	// Footer: legends crossfade between pages.
 	if (moving) {
@@ -868,13 +974,6 @@ void cc_blades_draw(const cc_ui_t *ui)
 	} else {
 		scr_footer_draw(ui, ui->view);
 	}
-
-	if (ui->vault_t > 0.0f)
-		vault_draw(ui);
-	if (ui->qm_t > 0.0f)
-		qm_draw(ui);
-	if (ui->toast_t > 0.0f)
-		toast_draw(ui);
-	cc_r_reset_layer();
-	ui_modals_draw(ui);
+	phase_mark(CC_PERF_FOOTER);
+	draw_overlays(ui);
 }

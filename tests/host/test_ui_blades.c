@@ -22,6 +22,7 @@
 #include "storage/vfs.h"
 #include "storage/vault.h"
 #include "ui/peers_ui.h"
+#include "ui/perf_hud.h"
 #include "ui/ui_internal.h"
 
 static cc_ui_t g_ui;
@@ -351,6 +352,7 @@ static void test_quick_menu_actions(void)
 		cc_vfs_set_host_root(root);
 		g_ui.qm_sel = CC_QM_QUICK_SAVE;
 		tap(CC_BTN_A);
+		EXPECT(cc_blades_io_wait(&g_ui, 5000)); // the save runs on the storage worker when it is up
 		EXPECT(strncmp(g_ui.status, "Saved ", 6) == 0 && strstr(g_ui.status, ".x360g") != NULL);
 		char path[96];
 		EXPECT(cc_ui_quick_save(&g_ui.song, path, sizeof path));
@@ -798,9 +800,106 @@ static void test_storage_controls(void)
 	(void)heap; // the picker stats drives (host file system): not a heap-free path
 }
 
+// Back held + RS click toggles the perf HUD and nothing else: play doesn't toggle and Back's
+// release doesn't open the Quick Menu.
+static void test_perf_hud_chord(void)
+{
+	fresh();
+	const bool before = cc_perf_hud_visible();
+	poll(CC_BTN_BACK);
+	poll(CC_BTN_BACK | CC_BTN_RS);
+	EXPECT(g_ui.perf_hud_toggled);
+	poll(CC_BTN_BACK);
+	poll(0);
+	EXPECT(cc_perf_hud_visible() != before);
+	EXPECT(!g_ui.qm_open && !g_ui.playing);
+	// The HUD draws (one frame's breakdown) without overflowing, then goes away again.
+	cc_perf_frame_end();
+	EXPECT(draw_frame()->overflows == 0);
+	poll(CC_BTN_BACK);
+	poll(CC_BTN_BACK | CC_BTN_RS);
+	poll(0);
+	EXPECT(cc_perf_hud_visible() == before);
+	EXPECT(!g_ui.qm_open);
+	// A plain Back tap still opens the Quick Menu.
+	tap(CC_BTN_BACK);
+	EXPECT(g_ui.qm_open);
+}
+
+// Motion runs on measured time: a blade slide, the Quick Menu and the vault reach the same point
+// after the same seconds at 60, 30 or 20 frames a second, and every move settles within a quarter
+// second or so (dashboard pace).
+static void test_motion_frame_rate_independent(void)
+{
+	static const float rates[3] = { 60.0f, 30.0f, 20.0f };
+	float trans[3], qm[3];
+	for (int r = 0; r < 3; r++) {
+		fresh();
+		ui_switch_view(&g_ui, CC_VIEW_SONG_PLAYER, CC_TRANS_SLIDE);
+		g_ui.qm_open = true;
+		const int frames = (int)(rates[r] * 0.1f + 0.5f); // 0.1 s
+		for (int f = 0; f < frames; f++)
+			cc_blades_update(&g_ui, 1.0f / rates[r], NULL);
+		trans[r] = g_ui.trans_t;
+		qm[r] = g_ui.qm_t;
+	}
+	EXPECT(fabsf(trans[0] - trans[1]) < 1e-3f && fabsf(trans[0] - trans[2]) < 1e-3f);
+	EXPECT(fabsf(qm[0] - qm[1]) < 1e-3f && fabsf(qm[0] - qm[2]) < 1e-3f);
+	EXPECT(CC_BLADE_SLIDE_SECONDS <= 0.25f && CC_BLADE_SWEEP_SECONDS <= 0.3f && CC_QM_POP_SECONDS <= 0.25f &&
+		CC_VAULT_SECONDS <= 0.35f);
+	EXPECT(fabsf(cc_blade_ease(CC_BLADE_T_HALF) - 0.5f) < 1e-4f);
+	// Settled after the slide's duration.
+	fresh();
+	ui_switch_view(&g_ui, CC_VIEW_SONG_PLAYER, CC_TRANS_SLIDE);
+	for (int f = 0; f < 16; f++)
+		cc_blades_update(&g_ui, 1.0f / 60.0f, NULL);
+	EXPECT(g_ui.transition == CC_TRANS_NONE);
+	// A held stick moves a macro by time: one 1/30 s poll does what two 1/60 s polls do.
+	fresh();
+	const float f0 = g_ui.song.master_filter;
+	g_pad.ls.x = 0.0f;
+	cc_pad_state_t pad;
+	memset(&pad, 0, sizeof pad);
+	pad.connected = true;
+	pad.ls.x = -0.5f;
+	g_ui.frame_dt = 1.0f / 60.0f;
+	cc_blades_input(&g_ui, &pad);
+	cc_blades_input(&g_ui, &pad);
+	const float two = g_ui.song.master_filter;
+	g_ui.song.master_filter = f0;
+	g_ui.frame_dt = 1.0f / 30.0f;
+	cc_blades_input(&g_ui, &pad);
+	EXPECT(fabsf(g_ui.song.master_filter - two) < 1e-5f && two != f0);
+}
+
+// The caches behind the frame budget: a steady frame replays every text run and chrome block it drew
+// the frame before (nothing re-recorded), and drawing with them matches drawing without them.
+static void test_ui_caches_steady(void)
+{
+	fresh();
+	cc_blades_show(&g_ui, CC_VIEW_SONG_PLAYER);
+	draw_frame();
+	uint32_t th0, tr0, tz0, bh0, br0;
+	cc_text_cache_stats(&th0, &tr0, &tz0);
+	ui_block_stats(&bh0, &br0);
+	const uint32_t glyphs = draw_frame()->glyphs;
+	uint32_t th1, tr1, tz1, bh1, br1;
+	cc_text_cache_stats(&th1, &tr1, &tz1);
+	ui_block_stats(&bh1, &br1);
+	EXPECT(th1 > th0 && tr1 == tr0);
+	EXPECT(bh1 > bh0 && br1 == br0);
+	// Replays count their glyphs like direct drawing.
+	cc_text_cache_reset();
+	EXPECT(draw_frame()->glyphs == glyphs);
+	EXPECT(draw_frame()->glyphs == glyphs);
+}
+
 void test_suite_ui_blades(void)
 {
 	RUN(test_font_metrics);
+	RUN(test_perf_hud_chord);
+	RUN(test_motion_frame_rate_independent);
+	RUN(test_ui_caches_steady);
 	RUN(test_renderer_primitives);
 	RUN(test_all_views_draw);
 	RUN(test_blade_navigation);

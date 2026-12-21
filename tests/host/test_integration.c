@@ -25,6 +25,7 @@
 #include "ui/ui_data.h"
 #include "ui/ui_internal.h"
 #include "storage/vfs.h"
+#include "storage/worker.h"
 #include <unistd.h>
 
 void cc_audio_host_process_block(uint32_t block_index);
@@ -156,7 +157,7 @@ static void test_int_draw_sizes(void)
 					g_ui.prev_view = CC_VIEW_SEQUENCER;
 					g_ui.view = views[v] == CC_VIEW_SEQUENCER ? CC_VIEW_SONG_PLAYER : views[v];
 					g_ui.transition = overlay == 3 ? CC_TRANS_SLIDE : CC_TRANS_SWEEP;
-					g_ui.trans_t = 0.5f;
+					g_ui.trans_t = CC_BLADE_T_HALF;
 				}
 				// Undo flash on every pad (the worst case for the pad cache: drawn around it).
 				if (v == 0 && overlay == 0)
@@ -166,7 +167,7 @@ static void test_int_draw_sizes(void)
 				EXPECT(st->overflows == 0);
 				EXPECT(st->vertices < CC_R_MAX_VERTICES);
 				EXPECT(g_flush_bad == 0);
-				EXPECT(g_flush_max <= CC_R_BATCH_VERTICES);
+				EXPECT(g_flush_max <= CC_R_BATCH_INDICES);
 				EXPECT(g_flushes == st->draws);
 			}
 		}
@@ -206,13 +207,15 @@ static void shapes(float x, float y)
 static void test_int_record_replay(void)
 {
 	static cc_vertex_t direct[20000], replayed[20000], rec_storage[20000];
-	cc_r_recording_t rec = { rec_storage, 20000, 0, false };
+	static uint16_t rec_indices[20000];
+	cc_r_recording_t rec = { .vertices = rec_storage, .capacity = 20000, .indices = rec_indices,
+		.index_capacity = 20000 };
 	cc_r_begin_frame(CC_SCREEN_W, CC_SCREEN_H);
 	cc_r_record_begin(&rec);
 	shapes(0, 0);
 	cc_r_record_end();
 	cc_r_end_frame();
-	EXPECT(rec.valid && rec.count > 300);
+	EXPECT(rec.valid && rec.count > 100 && rec.index_count > 300);
 	EXPECT(cc_r_stats()->vertices == 0); // recording draws nothing
 
 	for (int layer = 0; layer < 4; layer++) {
@@ -235,7 +238,7 @@ static void test_int_record_replay(void)
 			cc_r_set_layer_scaled(560, 352, 1.36f, 3.0f, -2.0f, 0.9f);
 		cc_r_replay(&rec, x, y);
 		const uint32_t nr = capture_end();
-		EXPECT(nd == nr && nd == rec.count);
+		EXPECT(nd == nr && nd == rec.index_count);
 		float worst_px = 0.0f, worst_c = 0.0f;
 		for (uint32_t i = 0; i < nd && i < nr; i++) {
 			const float ex = fabsf(direct[i].x - replayed[i].x) * 640.0f;
@@ -250,7 +253,9 @@ static void test_int_record_replay(void)
 
 	// A recording that runs out of room is refused, not replayed half-drawn.
 	cc_vertex_t tiny_storage[30];
-	cc_r_recording_t tiny = { tiny_storage, 30, 0, false };
+	uint16_t tiny_indices[30];
+	cc_r_recording_t tiny = { .vertices = tiny_storage, .capacity = 30, .indices = tiny_indices,
+		.index_capacity = 30 };
 	cc_r_record_begin(&tiny);
 	shapes(0, 0);
 	cc_r_record_end();
@@ -748,10 +753,16 @@ static void test_int_project_picker(void)
 	char root[] = "/tmp/cc_int_proj_XXXXXX";
 	EXPECT(mkdtemp(root) != NULL);
 	cc_vfs_set_host_root(root);
+	// The file work runs on the storage worker, as on the console (ui_io_start); start it if this
+	// run hasn't, and wait for each job (cc_blades_io_wait) before checking its result.
+	cc_worker_t *worker = cc_storage_worker();
+	const bool started_here = !worker->started && cc_worker_start(worker, "storage");
+	EXPECT(worker->started);
 	// Quick Menu > Quick Save (.x360g).
 	tap(CC_BTN_BACK);
 	g_ui.qm_sel = CC_QM_QUICK_SAVE;
 	tap(CC_BTN_A);
+	EXPECT(cc_blades_io_wait(&g_ui, 5000));
 	EXPECT(strncmp(g_ui.status, "Saved game:\\Projects\\", 21) == 0);
 	tap(CC_BTN_B);
 	EXPECT(!g_ui.qm_open);
@@ -759,27 +770,34 @@ static void test_int_project_picker(void)
 	ui_switch_view(&g_ui, CC_VIEW_ARRANGER, CC_TRANS_NONE);
 	const float bpm = g_ui.song.bpm;
 	tap(CC_BTN_Y);
+	EXPECT(cc_blades_io_wait(&g_ui, 5000)); // the drive probe
 	EXPECT(g_ui.pick_open && g_ui.pick_action == 0);
 	// game: is always offered; pick it (the last entry).
 	EXPECT(g_ui.pick_count >= 1);
 	g_ui.pick_sel = g_ui.pick_count - 1;
 	tap(CC_BTN_A);
+	EXPECT(cc_blades_io_wait(&g_ui, 5000));
 	EXPECT(!g_ui.pick_open && strncmp(g_ui.status, "Saved ", 6) == 0);
 	// Change the tempo, then LOAD it back.
 	g_ui.song.bpm = bpm + 17.0f;
 	ui_publish(&g_ui);
 	tap(CC_BTN_Y);
+	EXPECT(cc_blades_io_wait(&g_ui, 5000));
 	tap(CC_BTN_DPAD_RIGHT);
 	EXPECT(g_ui.pick_action == 1);
 	g_ui.pick_sel = g_ui.pick_count - 1;
 	tap(CC_BTN_A);
+	EXPECT(cc_blades_io_wait(&g_ui, 5000)); // the drive's project list
 	EXPECT(g_ui.pick_open && g_ui.pick_stage == 1);
 	frame();
 	tap(CC_BTN_A);
+	EXPECT(cc_blades_io_wait(&g_ui, 5000));
 	EXPECT(!g_ui.pick_open && strncmp(g_ui.status, "Loaded ", 7) == 0);
 	EXPECT(fabsf(g_ui.song.bpm - bpm) < 0.01f);
 	pump(3);
 	EXPECT(fabsf(cc_song_acquire()->bpm - bpm) < 0.01f); // the engine has the loaded song
+	if (started_here)
+		cc_worker_stop(worker);
 	// The arrangement still plays after a load.
 	tap(CC_BTN_RS);
 	pump(3);
@@ -1058,7 +1076,7 @@ static void test_int_frame_budget(void)
 	g_ui.prev_view = CC_VIEW_SONG_PLAYER;
 	g_ui.view = CC_VIEW_SEQUENCER;
 	g_ui.transition = CC_TRANS_SLIDE;
-	g_ui.trans_t = 0.5f;
+	g_ui.trans_t = CC_BLADE_T_HALF;
 	frame();
 	// Best of five batches: the host may be busy with other work; the fastest batch is the cost.
 	double ms = 1e9;

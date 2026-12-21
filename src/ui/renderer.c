@@ -6,6 +6,7 @@
 #include "../core/cc_log.h"
 #include "../core/cc_platform.h"
 #include "atlas.h"
+#include "perf_hud.h"
 
 #if CC_TARGET_XBOX360
 #include "coldchromebox360_shaders.h"
@@ -22,17 +23,27 @@ enum {
 };
 
 // --- CPU staging batch (platform independent) ---------------------------------------------------
+//
+// Indexed: each primitive reserves its vertices and indices, emits every distinct vertex once and
+// then its triangles as indices (tri()), in the same order the unindexed renderer emitted them, so
+// the rasterised result is identical while a rounded rectangle's ~138 vertices become ~32, and the
+// per-vertex transform, gradient lookups and the write-combined copy shrink with them.
 
 static cc_vertex_t g_batch[CC_R_BATCH_VERTICES];
-CC_STATIC_ASSERT(CC_R_BATCH_VERTICES % 3 == 0 && CC_R_BATCH_VERTICES <= 65535, "whole triangles, one xsdk_gpu_draw");
+static uint16_t g_bidx[CC_R_BATCH_INDICES];
+CC_STATIC_ASSERT(CC_R_BATCH_INDICES % 3 == 0 && CC_R_BATCH_INDICES <= 65535, "whole triangles, one indexed draw");
+CC_STATIC_ASSERT(CC_R_BATCH_VERTICES <= 65536, "16-bit indices");
 static uint32_t g_batch_count;    // vertices waiting for the next flush
+static uint32_t g_index_count;    // indices waiting for the next flush
 static uint32_t g_frame_vertices; // vertices already flushed this frame
+static uint32_t g_frame_indices;  // indices already flushed this frame (each flush's list starts on 4 bytes)
 static uint32_t g_width = CC_SCREEN_W;
 static uint32_t g_height = CC_SCREEN_H;
 static cc_r_stats_t g_stats;
 // Layer transform and opacity.
 static float g_m[9] = { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
 static bool g_identity = true;
+static bool g_affine = true;
 static float g_alpha = 1.0f;
 // Clip stack (screen pixels, x0 y0 x1 y1).
 static float g_clip[CC_R_CLIP_DEPTH + 1][4];
@@ -40,10 +51,13 @@ static uint32_t g_clip_depth;
 // Atlas texel centre of the white block (what untextured geometry samples).
 static float g_white_u, g_white_v;
 
+// Time spent in backend_flush this frame (the copy into GPU memory and the draw's packets).
+static uint64_t g_upload_ticks;
+
 // Active recording (cc_r_record_begin), or NULL.
 static cc_r_recording_t *g_rec;
 
-static void backend_flush(const cc_vertex_t *vertices, uint32_t count);
+static void backend_flush(const cc_vertex_t *vertices, uint32_t count, const uint16_t *indices, uint32_t index_count);
 static void backend_scissor(const float clip[4]);
 
 static inline void emit(float x, float y, float u, float v, cc_color_t c)
@@ -86,22 +100,56 @@ static inline void emit_w(float x, float y, cc_color_t c)
 	emit(x, y, g_white_u, g_white_v, c);
 }
 
-static bool reserve(uint32_t vertices)
+// Index the next emitted vertex will have (in the batch or the recording).
+static inline uint32_t vbase(void)
+{
+	return g_rec ? g_rec->count : g_batch_count;
+}
+
+static inline void tri(uint32_t a, uint32_t b, uint32_t c)
+{
+	uint16_t *o;
+	if (g_rec) {
+		o = &g_rec->indices[g_rec->index_count];
+		g_rec->index_count += 3;
+	} else {
+		o = &g_bidx[g_index_count];
+		g_index_count += 3;
+	}
+	o[0] = (uint16_t)a;
+	o[1] = (uint16_t)b;
+	o[2] = (uint16_t)c;
+}
+
+// Quad from four consecutive vertices TL, TR, BR, BL at b: (0 1 2) (0 2 3), as rectangles always were.
+static inline void quad_idx(uint32_t b)
+{
+	tri(b, b + 1, b + 2);
+	tri(b, b + 2, b + 3);
+}
+
+// Room for `vertices` new vertices and `indices` new indices in one batch (flushing first if needed).
+static bool reserve(uint32_t vertices, uint32_t indices)
 {
 	if (g_rec) {
-		if (!g_rec->valid || g_rec->count + vertices > g_rec->capacity) {
+		if (!g_rec->valid || g_rec->count + vertices > g_rec->capacity ||
+			g_rec->index_count + indices > g_rec->index_capacity) {
 			g_rec->valid = false;
 			return false;
 		}
 		return true;
 	}
-	if (vertices > CC_R_BATCH_VERTICES) {
+	// A fully transparent layer blends to exactly what is underneath: emit nothing.
+	if (g_alpha <= 0.0f)
+		return false;
+	if (vertices > CC_R_BATCH_VERTICES || indices > CC_R_BATCH_INDICES) {
 		g_stats.overflows++; // one primitive bigger than a draw: callers keep under this
 		return false;
 	}
-	if (g_batch_count + vertices > CC_R_BATCH_VERTICES)
+	if (g_batch_count + vertices > CC_R_BATCH_VERTICES || g_index_count + indices > CC_R_BATCH_INDICES)
 		cc_r_flush();
-	if (g_frame_vertices + g_batch_count + vertices > CC_R_MAX_VERTICES) {
+	if (g_frame_vertices + g_batch_count + vertices > CC_R_MAX_VERTICES ||
+		g_frame_indices + g_index_count + indices > CC_R_MAX_INDICES) {
 		g_stats.overflows++;
 		return false;
 	}
@@ -110,18 +158,33 @@ static bool reserve(uint32_t vertices)
 
 void cc_r_flush(void)
 {
-	if (g_batch_count == 0)
+	if (g_index_count == 0) {
+		g_batch_count = 0;
 		return;
-	backend_flush(g_batch, g_batch_count);
+	}
+	backend_flush(g_batch, g_batch_count, g_bidx, g_index_count);
 	g_frame_vertices += g_batch_count;
+	g_frame_indices += (g_index_count + 1u) & ~1u; // the next list starts on 4 bytes
 	g_stats.vertices += g_batch_count;
+	g_stats.indices += g_index_count;
 	g_stats.draws++;
 	g_batch_count = 0;
+	g_index_count = 0;
 }
 
 void cc_r_count_glyph(void)
 {
 	g_stats.glyphs++;
+}
+
+void cc_r_count_glyphs(uint32_t n)
+{
+	g_stats.glyphs += n;
+}
+
+bool cc_r_recording(void)
+{
+	return g_rec != NULL;
 }
 
 const cc_r_stats_t *cc_r_stats(void)
@@ -132,8 +195,11 @@ const cc_r_stats_t *cc_r_stats(void)
 static void frame_reset(void)
 {
 	g_batch_count = 0;
+	g_index_count = 0;
 	g_frame_vertices = 0;
+	g_frame_indices = 0;
 	memset(&g_stats, 0, sizeof g_stats);
+	g_upload_ticks = 0;
 	cc_r_reset_layer();
 	g_clip_depth = 0;
 	g_clip[0][0] = 0.0f;
@@ -145,63 +211,133 @@ static void frame_reset(void)
 	g_white_v = ((float)w.y + (float)w.h * 0.5f) / CC_ATLAS_H;
 }
 
+// True when the box (x0, y0, x1, y1) in layer pixels, under the current affine layer, cannot touch
+// the current clip rectangle (screen pixels) - so nothing inside it would reach the screen.
+static bool culled_box(float x0, float y0, float x1, float y1)
+{
+	if (!g_affine)
+		return false;
+	const float *c = g_clip[g_clip_depth];
+	// Affine: the image of a box is bounded by the images of its corners.
+	const float ax = g_m[0] * x0, bx = g_m[0] * x1, ay = g_m[1] * y0, by = g_m[1] * y1;
+	const float cx = g_m[3] * x0, dx = g_m[3] * x1, cy = g_m[4] * y0, dy = g_m[4] * y1;
+	const float sx0 = (ax < bx ? ax : bx) + (ay < by ? ay : by) + g_m[2];
+	const float sx1 = (ax > bx ? ax : bx) + (ay > by ? ay : by) + g_m[2];
+	const float sy0 = (cx < dx ? cx : dx) + (cy < dy ? cy : dy) + g_m[5];
+	const float sy1 = (cx > dx ? cx : dx) + (cy > dy ? cy : dy) + g_m[5];
+	return sx1 < c[0] || sx0 > c[2] || sy1 < c[1] || sy0 > c[3];
+}
+
+bool cc_r_box_culled(float x, float y, float w, float h)
+{
+	if (g_rec)
+		return false;
+	if (g_alpha <= 0.0f)
+		return true;
+	return culled_box(x, y, x + w, y + h);
+}
+
 // --- Recordings ------------------------------------------------------------------------------------
 
 void cc_r_record_begin(cc_r_recording_t *rec)
 {
 	rec->count = 0;
-	rec->valid = rec->vertices != NULL && rec->capacity > 0;
+	rec->index_count = 0;
+	rec->valid = rec->vertices != NULL && rec->capacity > 0 && rec->indices != NULL && rec->index_capacity > 0;
 	g_rec = rec;
 }
 
 void cc_r_record_end(void)
 {
+	cc_r_recording_t *rec = g_rec;
 	g_rec = NULL;
+	if (!rec)
+		return;
+	// A replay goes out as one piece of one batch.
+	if (rec->count > CC_R_BATCH_VERTICES || rec->index_count > CC_R_BATCH_INDICES)
+		rec->valid = false;
+	float b[4] = { 1e30f, 1e30f, -1e30f, -1e30f };
+	for (uint32_t i = 0; i < rec->count; i++) {
+		const cc_vertex_t *v = &rec->vertices[i];
+		b[0] = v->x < b[0] ? v->x : b[0];
+		b[1] = v->y < b[1] ? v->y : b[1];
+		b[2] = v->x > b[2] ? v->x : b[2];
+		b[3] = v->y > b[3] ? v->y : b[3];
+	}
+	memcpy(rec->bounds, b, sizeof b);
 }
 
 void cc_r_replay(const cc_r_recording_t *rec, float dx, float dy)
 {
-	if (!rec->valid || rec->count == 0 || g_rec)
+	if (!rec->valid || rec->index_count == 0 || g_rec)
 		return;
-	// In pieces no larger than the batch, so a recording always fits whole triangles.
-	for (uint32_t done = 0; done < rec->count;) {
-		uint32_t n = rec->count - done;
-		if (n > CC_R_BATCH_VERTICES)
-			n = CC_R_BATCH_VERTICES;
-		if (!reserve(n))
-			return;
-		const cc_vertex_t *v = rec->vertices + done;
-		// An affine layer (no layer, the blade slides, the Quick Menu's zoom) folds the offset into
-		// its constants: per vertex, two multiply-adds per axis and no divide.
-		const bool affine = g_m[6] == 0.0f && g_m[7] == 0.0f && g_m[8] == 1.0f;
-		if (affine) {
-			const float kx = 2.0f / (float)CC_SCREEN_W, ky = 2.0f / (float)CC_SCREEN_H;
-			// x' = m0 (x + dx) + m1 (y + dy) + m2, then NDC with D3D9 pixel centres (emit()).
-			const float ax = g_m[0] * kx, bxy = g_m[1] * kx;
-			const float cx = (g_m[0] * dx + g_m[1] * dy + g_m[2] - 0.5f) * kx - 1.0f;
-			const float ay = g_m[4] * ky, byx = g_m[3] * ky;
-			const float cy = 1.0f - (g_m[3] * dx + g_m[4] * dy + g_m[5] - 0.5f) * ky;
-			const float alpha = g_alpha;
-			cc_vertex_t *o = &g_batch[g_batch_count];
-			for (uint32_t i = 0; i < n; i++) {
-				o[i].x = v[i].x * ax + v[i].y * bxy + cx;
-				o[i].y = cy - v[i].x * byx - v[i].y * ay;
-				o[i].u = v[i].u;
-				o[i].v = v[i].v;
-				o[i].r = v[i].r;
-				o[i].g = v[i].g;
-				o[i].b = v[i].b;
-				o[i].a = v[i].a * alpha;
+	if (culled_box(rec->bounds[0] + dx, rec->bounds[1] + dy, rec->bounds[2] + dx, rec->bounds[3] + dy))
+		return;
+	const uint32_t n = rec->count;
+	if (!reserve(n, rec->index_count))
+		return;
+	const uint32_t base = g_batch_count;
+	const cc_vertex_t *v = rec->vertices;
+	if (g_affine && dx == 0.0f && dy == 0.0f) {
+		// Replayed where it was recorded (text runs): emit()'s arithmetic exactly, so glyph edges that
+		// sit on pixel centres rasterise as they did when drawn directly.
+		const float kx = 2.0f / (float)CC_SCREEN_W, ky = 2.0f / (float)CC_SCREEN_H;
+		const float m0 = g_m[0], m1 = g_m[1], m2 = g_m[2], m3 = g_m[3], m4 = g_m[4], m5 = g_m[5];
+		const bool identity = g_identity;
+		const float alpha = g_alpha;
+		cc_vertex_t *o = &g_batch[base];
+		for (uint32_t i = 0; i < n; i++) {
+			float x = v[i].x, y = v[i].y;
+			if (!identity) {
+				const float tx = (m0 * x + m1 * y + m2) * 1.0f;
+				const float ty = (m3 * x + m4 * y + m5) * 1.0f;
+				x = tx;
+				y = ty;
 			}
-			g_batch_count += n;
-		} else {
-			for (uint32_t i = 0; i < n; i++) {
-				const cc_color_t c = { v[i].r, v[i].g, v[i].b, v[i].a };
-				emit(v[i].x + dx, v[i].y + dy, v[i].u, v[i].v, c);
-			}
+			o[i].x = (x - 0.5f) * kx - 1.0f;
+			o[i].y = 1.0f - (y - 0.5f) * ky;
+			o[i].u = v[i].u;
+			o[i].v = v[i].v;
+			o[i].r = v[i].r;
+			o[i].g = v[i].g;
+			o[i].b = v[i].b;
+			o[i].a = v[i].a * alpha;
 		}
-		done += n;
+		g_batch_count += n;
+	} else if (g_affine) {
+		// An affine layer (no layer, the blade slides, the Quick Menu's zoom) folds the offset into its
+		// constants: per vertex, two multiply-adds per axis and no divide.
+		const float kx = 2.0f / (float)CC_SCREEN_W, ky = 2.0f / (float)CC_SCREEN_H;
+		// x' = m0 (x + dx) + m1 (y + dy) + m2, then NDC with D3D9 pixel centres (emit()).
+		const float ax = g_m[0] * kx, bxy = g_m[1] * kx;
+		const float cx = (g_m[0] * dx + g_m[1] * dy + g_m[2] - 0.5f) * kx - 1.0f;
+		const float ay = g_m[4] * ky, byx = g_m[3] * ky;
+		const float cy = 1.0f - (g_m[3] * dx + g_m[4] * dy + g_m[5] - 0.5f) * ky;
+		const float alpha = g_alpha;
+		cc_vertex_t *o = &g_batch[base];
+		for (uint32_t i = 0; i < n; i++) {
+			o[i].x = v[i].x * ax + v[i].y * bxy + cx;
+			o[i].y = cy - v[i].x * byx - v[i].y * ay;
+			o[i].u = v[i].u;
+			o[i].v = v[i].v;
+			o[i].r = v[i].r;
+			o[i].g = v[i].g;
+			o[i].b = v[i].b;
+			o[i].a = v[i].a * alpha;
+		}
+		g_batch_count += n;
+	} else {
+		for (uint32_t i = 0; i < n; i++) {
+			const cc_color_t c = { v[i].r, v[i].g, v[i].b, v[i].a };
+			emit(v[i].x + dx, v[i].y + dy, v[i].u, v[i].v, c);
+		}
 	}
+	const uint16_t *src = rec->indices;
+	uint16_t *dst = &g_bidx[g_index_count];
+	const uint32_t ni = rec->index_count;
+	for (uint32_t i = 0; i < ni; i++)
+		dst[i] = (uint16_t)(src[i] + base);
+	g_index_count += ni;
 }
 
 // --- Layer transform --------------------------------------------------------------------------------
@@ -209,6 +345,7 @@ void cc_r_replay(const cc_r_recording_t *rec, float dx, float dy)
 void cc_r_set_transform(const float m[9])
 {
 	memcpy(g_m, m, sizeof g_m);
+	g_affine = m[6] == 0.0f && m[7] == 0.0f && m[8] == 1.0f;
 	g_identity = m[0] == 1.0f && m[1] == 0.0f && m[2] == 0.0f && m[3] == 0.0f && m[4] == 1.0f && m[5] == 0.0f &&
 		m[6] == 0.0f && m[7] == 0.0f && m[8] == 1.0f;
 }
@@ -413,14 +550,31 @@ static uint32_t clip_half(const float *in, uint32_t n, float *out, const axis_t 
 
 static void fan(const float *p, uint32_t n, const axis_t *a)
 {
-	if (n < 3 || !reserve((n - 2) * 3))
+	if (n < 3 || !reserve(n, (n - 2) * 3))
 		return;
-	const cc_color_t c0 = axis_col(a, p[0], p[1]);
-	for (uint32_t i = 1; i + 1 < n; i++) {
-		emit_w(p[0], p[1], c0);
+	const uint32_t b = vbase();
+	for (uint32_t i = 0; i < n; i++)
 		emit_w(p[2 * i], p[2 * i + 1], axis_col(a, p[2 * i], p[2 * i + 1]));
-		emit_w(p[2 * i + 2], p[2 * i + 3], axis_col(a, p[2 * i + 2], p[2 * i + 3]));
+	for (uint32_t i = 1; i + 1 < n; i++)
+		tri(b, b + i, b + i + 1);
+}
+
+// Gradient stops strictly inside the polygon's extent along the axis (where it must be cut).
+static uint32_t grad_cuts(const float *p, uint32_t n, const axis_t *a, float *cuts)
+{
+	if (a->g->n <= 1)
+		return 0;
+	float tmin = 1e30f, tmax = -1e30f;
+	for (uint32_t i = 0; i < n; i++) {
+		const float t = axis_t_of(a, p[2 * i], p[2 * i + 1]);
+		tmin = t < tmin ? t : tmin;
+		tmax = t > tmax ? t : tmax;
 	}
+	uint32_t nc = 0;
+	for (uint32_t i = 0; i < a->g->n; i++)
+		if (a->g->pos[i] > tmin + 1e-5f && a->g->pos[i] < tmax - 1e-5f && (nc == 0 || a->g->pos[i] > cuts[nc - 1] + 1e-5f))
+			cuts[nc++] = a->g->pos[i];
+	return nc;
 }
 
 // Fills a convex polygon, split into slabs at every gradient stop inside it so each slab is exactly
@@ -429,19 +583,8 @@ static void fill_convex(const float *p, uint32_t n, const axis_t *a)
 {
 	if (n < 3)
 		return;
-	float tmin = 1e30f, tmax = -1e30f;
-	for (uint32_t i = 0; i < n; i++) {
-		const float t = axis_t_of(a, p[2 * i], p[2 * i + 1]);
-		tmin = t < tmin ? t : tmin;
-		tmax = t > tmax ? t : tmax;
-	}
 	float cuts[CC_GRAD_MAX_STOPS + 2];
-	uint32_t nc = 0;
-	if (a->g->n > 1)
-		for (uint32_t i = 0; i < a->g->n; i++)
-			if (a->g->pos[i] > tmin + 1e-5f && a->g->pos[i] < tmax - 1e-5f &&
-				(nc == 0 || a->g->pos[i] > cuts[nc - 1] + 1e-5f))
-				cuts[nc++] = a->g->pos[i];
+	const uint32_t nc = grad_cuts(p, n, a, cuts);
 	if (nc == 0) {
 		fan(p, n, a);
 		return;
@@ -463,7 +606,8 @@ static void fill_convex(const float *p, uint32_t n, const axis_t *a)
 }
 
 // Outline with per-point outward unit normals: fills the polygon inset by feather/2 and adds a ring
-// out to +feather/2 that fades to transparent - the anti-aliased edge.
+// out to +feather/2 that fades to transparent - the anti-aliased edge. When no gradient stop cuts the
+// inset polygon, the fill's fan and the ring share its vertices.
 static void fill_path(const float *p, const float *nrm, uint32_t n, const axis_t *a, float feather)
 {
 	if (n < 3)
@@ -480,21 +624,32 @@ static void fill_path(const float *p, const float *nrm, uint32_t n, const axis_t
 		outer[2 * i] = p[2 * i] + nrm[2 * i] * h;
 		outer[2 * i + 1] = p[2 * i + 1] + nrm[2 * i + 1] * h;
 	}
-	fill_convex(inner, n, a);
-	if (!reserve(n * 6))
-		return;
+	float cuts[CC_GRAD_MAX_STOPS + 2];
+	const bool shared = grad_cuts(inner, n, a, cuts) == 0;
+	uint32_t bi;
+	if (shared) {
+		if (!reserve(2 * n, (n - 2) * 3 + n * 6))
+			return;
+		bi = vbase();
+		for (uint32_t i = 0; i < n; i++)
+			emit_w(inner[2 * i], inner[2 * i + 1], axis_col(a, inner[2 * i], inner[2 * i + 1]));
+		for (uint32_t i = 1; i + 1 < n; i++)
+			tri(bi, bi + i, bi + i + 1);
+	} else {
+		fill_convex(inner, n, a);
+		if (!reserve(2 * n, n * 6))
+			return;
+		bi = vbase();
+		for (uint32_t i = 0; i < n; i++)
+			emit_w(inner[2 * i], inner[2 * i + 1], axis_col(a, inner[2 * i], inner[2 * i + 1]));
+	}
+	const uint32_t bo = vbase();
+	for (uint32_t i = 0; i < n; i++)
+		emit_w(outer[2 * i], outer[2 * i + 1], cc_color_alpha(axis_col(a, outer[2 * i], outer[2 * i + 1]), 0.0f));
 	for (uint32_t i = 0; i < n; i++) {
-		const uint32_t j = (i + 1) % n;
-		const cc_color_t ci = axis_col(a, inner[2 * i], inner[2 * i + 1]);
-		const cc_color_t cj = axis_col(a, inner[2 * j], inner[2 * j + 1]);
-		const cc_color_t oi = cc_color_alpha(axis_col(a, outer[2 * i], outer[2 * i + 1]), 0.0f);
-		const cc_color_t oj = cc_color_alpha(axis_col(a, outer[2 * j], outer[2 * j + 1]), 0.0f);
-		emit_w(inner[2 * i], inner[2 * i + 1], ci);
-		emit_w(inner[2 * j], inner[2 * j + 1], cj);
-		emit_w(outer[2 * j], outer[2 * j + 1], oj);
-		emit_w(inner[2 * i], inner[2 * i + 1], ci);
-		emit_w(outer[2 * j], outer[2 * j + 1], oj);
-		emit_w(outer[2 * i], outer[2 * i + 1], oi);
+		const uint32_t j = i + 1 < n ? i + 1 : 0;
+		tri(bi + i, bi + j, bo + j);
+		tri(bi + i, bo + j, bo + i);
 	}
 }
 
@@ -669,7 +824,7 @@ static axis_t box_axis(const cc_grad_t *g, float x, float y, float w, float h, f
 
 void cc_r_rrect4(float x, float y, float w, float h, const float radii[4], const cc_grad_t *g, float angle_deg)
 {
-	if (w <= 0.0f || h <= 0.0f)
+	if (w <= 0.0f || h <= 0.0f || cc_r_box_culled(x - 1.0f, y - 1.0f, w + 2.0f, h + 2.0f))
 		return;
 	static float p[2 * MAX_PATH], nrm[2 * MAX_PATH];
 	const uint32_t n = rrect_path(x, y, w, h, radii, p, nrm);
@@ -693,15 +848,15 @@ void cc_r_rrect(float x, float y, float w, float h, float radius, cc_color_t top
 // would blur a 1 px rule into two half-strength pixels.
 static void rect_grad(float x, float y, float w, float h, cc_color_t c0, cc_color_t c1, bool vertical)
 {
-	if (w <= 0.0f || h <= 0.0f || !reserve(6))
+	if (w <= 0.0f || h <= 0.0f || cc_r_box_culled(x, y, w, h) || !reserve(4, 6))
 		return;
 	const cc_color_t tl = c0, tr = vertical ? c0 : c1, br = c1, bl = vertical ? c1 : c0;
+	const uint32_t b = vbase();
 	emit_w(x, y, tl);
 	emit_w(x + w, y, tr);
 	emit_w(x + w, y + h, br);
-	emit_w(x, y, tl);
-	emit_w(x + w, y + h, br);
 	emit_w(x, y + h, bl);
+	quad_idx(b);
 }
 
 void cc_r_rect(float x, float y, float w, float h, cc_color_t color)
@@ -735,34 +890,30 @@ static void band(const float *p, const float *nrm, uint32_t n, bool closed, floa
 	}
 	const float o0 = i0 - 1.0f, o1 = i1 + 1.0f;
 	const uint32_t edges = closed ? n : n - 1;
-	if (!reserve(edges * 18))
+	const bool mid_strip = i1 > i0;
+	if (!reserve(n * 4, edges * (mid_strip ? 18 : 12)))
 		return;
-	// Polylines, arcs and strokes are nearly always one colour: skip the 8 gradient lookups an edge.
+	// Polylines, arcs and strokes are nearly always one colour: skip the 8 gradient lookups a point.
 	const bool solid = a->g->n <= 1;
 	const cc_color_t solid_c = a->g->col[0];
+	const float ds[4] = { o0, i0, i1, o1 };
+	// Four vertices across the band at every point, shared by the edges either side of it.
+	const uint32_t b = vbase();
+	for (uint32_t i = 0; i < n; i++) {
+		const float px = p[2 * i], py = p[2 * i + 1], nx = nrm[2 * i], ny = nrm[2 * i + 1];
+		for (int l = 0; l < 4; l++) {
+			const float vx = px + nx * ds[l], vy = py + ny * ds[l];
+			emit_w(vx, vy, cc_color_alpha(solid ? solid_c : axis_col(a, vx, vy), (l == 0 || l == 3) ? 0.0f : fade));
+		}
+	}
 	for (uint32_t i = 0; i < edges; i++) {
-		const uint32_t j = (i + 1) % n;
-		const float px[2] = { p[2 * i], p[2 * j] }, py[2] = { p[2 * i + 1], p[2 * j + 1] };
-		const float nx[2] = { nrm[2 * i], nrm[2 * j] }, ny[2] = { nrm[2 * i + 1], nrm[2 * j + 1] };
-		const float ds[4] = { o0, i0, i1, o1 };
-		float vx[2][4], vy[2][4];
-		cc_color_t vc[2][4];
-		for (int k = 0; k < 2; k++)
-			for (int l = 0; l < 4; l++) {
-				vx[k][l] = px[k] + nx[k] * ds[l];
-				vy[k][l] = py[k] + ny[k] * ds[l];
-				vc[k][l] = cc_color_alpha(solid ? solid_c : axis_col(a, vx[k][l], vy[k][l]),
-					(l == 0 || l == 3) ? 0.0f : fade);
-			}
-		for (int l = 0; l < 3; l++) {
-			if (l == 1 && i1 <= i0)
+		const uint32_t j = i + 1 < n ? i + 1 : 0;
+		const uint32_t A = b + 4 * i, B = b + 4 * j;
+		for (uint32_t l = 0; l < 3; l++) {
+			if (l == 1 && !mid_strip)
 				continue;
-			emit_w(vx[0][l], vy[0][l], vc[0][l]);
-			emit_w(vx[1][l], vy[1][l], vc[1][l]);
-			emit_w(vx[1][l + 1], vy[1][l + 1], vc[1][l + 1]);
-			emit_w(vx[0][l], vy[0][l], vc[0][l]);
-			emit_w(vx[1][l + 1], vy[1][l + 1], vc[1][l + 1]);
-			emit_w(vx[0][l + 1], vy[0][l + 1], vc[0][l + 1]);
+			tri(A + l, B + l, B + l + 1);
+			tri(A + l, B + l + 1, A + l + 1);
 		}
 	}
 }
@@ -836,42 +987,46 @@ void cc_r_disc(float cx, float cy, float radius, const cc_grad_t *radial)
 			rr[nr++] = radial->pos[i];
 	rr[nr++] = 1.0f;
 	const float inner_rim = radius > 1.0f ? (radius - 0.5f) / radius : 1.0f;
-	if (!reserve(n * 3 + nr * n * 6 + n * 6))
+	if (cc_r_box_culled(cx - radius - 1.0f, cy - radius - 1.0f, 2.0f * radius + 2.0f, 2.0f * radius + 2.0f) ||
+		!reserve(1 + (nr + 1) * (n + 1), n * 3 + (nr - 1) * n * 6 + n * 6))
 		return;
 	static float cs[129], sn[129];
 	sincos_steps(0.0f, 2.0f * CC_PI, n, cs, sn);
+	// The centre, then a ring of n + 1 vertices at every level (each stop, then the inner rim), then
+	// the feathered outer rim; triangles in the order the segments always drew them.
+	const uint32_t b = vbase();
+	emit_w(cx, cy, cc_grad_eval(radial, 0.0f));
+	float prev = 0.0f;
+	for (uint32_t k = 0; k < nr; k++) {
+		float t = rr[k] < 1.0f ? rr[k] : inner_rim;
+		if (t < prev)
+			t = prev;
+		const cc_color_t ct = cc_grad_eval(radial, t);
+		const float r1 = t * radius;
+		for (uint32_t i = 0; i <= n; i++)
+			emit_w(cx + cs[i] * r1, cy + sn[i] * r1, ct);
+		prev = t;
+	}
+	const float ro = radius + 0.5f;
+	const cc_color_t co = cc_color_alpha(cc_grad_eval(radial, 1.0f), 0.0f);
+	for (uint32_t i = 0; i <= n; i++)
+		emit_w(cx + cs[i] * ro, cy + sn[i] * ro, co);
+	const uint32_t row = n + 1;
+	const uint32_t rim = b + 1 + nr * row;
 	for (uint32_t i = 0; i < n; i++) {
-		const float c0 = cs[i], s0 = sn[i], c1 = cs[i + 1], s1 = sn[i + 1];
-		float prev = 0.0f;
 		for (uint32_t k = 0; k < nr; k++) {
-			float t = rr[k] < 1.0f ? rr[k] : inner_rim;
-			if (t < prev)
-				t = prev;
-			const cc_color_t cp = cc_grad_eval(radial, prev), ct = cc_grad_eval(radial, t);
-			const float r0 = prev * radius, r1 = t * radius;
+			const uint32_t L = b + 1 + k * row + i;
 			if (k == 0) {
-				emit_w(cx, cy, cp);
-				emit_w(cx + c0 * r1, cy + s0 * r1, ct);
-				emit_w(cx + c1 * r1, cy + s1 * r1, ct);
+				tri(b, L, L + 1);
 			} else {
-				emit_w(cx + c0 * r0, cy + s0 * r0, cp);
-				emit_w(cx + c1 * r0, cy + s1 * r0, cp);
-				emit_w(cx + c1 * r1, cy + s1 * r1, ct);
-				emit_w(cx + c0 * r0, cy + s0 * r0, cp);
-				emit_w(cx + c1 * r1, cy + s1 * r1, ct);
-				emit_w(cx + c0 * r1, cy + s0 * r1, ct);
+				const uint32_t P = L - row;
+				tri(P, P + 1, L + 1);
+				tri(P, L + 1, L);
 			}
-			prev = t;
 		}
-		// Feathered rim.
-		const float ri = prev * radius, ro = radius + 0.5f;
-		const cc_color_t ci = cc_grad_eval(radial, prev), co = cc_color_alpha(cc_grad_eval(radial, 1.0f), 0.0f);
-		emit_w(cx + c0 * ri, cy + s0 * ri, ci);
-		emit_w(cx + c1 * ri, cy + s1 * ri, ci);
-		emit_w(cx + c1 * ro, cy + s1 * ro, co);
-		emit_w(cx + c0 * ri, cy + s0 * ri, ci);
-		emit_w(cx + c1 * ro, cy + s1 * ro, co);
-		emit_w(cx + c0 * ro, cy + s0 * ro, co);
+		const uint32_t L = b + 1 + (nr - 1) * row + i;
+		tri(L, L + 1, rim + i + 1);
+		tri(L, rim + i + 1, rim + i);
 	}
 }
 
@@ -973,36 +1128,40 @@ void cc_r_polyline(const float *xy, uint32_t n, float thickness, cc_color_t colo
 
 void cc_r_tri(float x0, float y0, cc_color_t c0, float x1, float y1, cc_color_t c1, float x2, float y2, cc_color_t c2)
 {
-	if (!reserve(3))
+	if (!reserve(3, 3))
 		return;
+	const uint32_t b = vbase();
 	emit_w(x0, y0, c0);
 	emit_w(x1, y1, c1);
 	emit_w(x2, y2, c2);
+	tri(b, b + 1, b + 2);
 }
 
 void cc_r_quad(const float xy[8], const cc_color_t c[4])
 {
-	if (!reserve(6))
+	if (!reserve(4, 6))
 		return;
+	const uint32_t b = vbase();
 	emit_w(xy[0], xy[1], c[0]);
 	emit_w(xy[2], xy[3], c[1]);
 	emit_w(xy[4], xy[5], c[2]);
-	emit_w(xy[0], xy[1], c[0]);
-	emit_w(xy[4], xy[5], c[2]);
 	emit_w(xy[6], xy[7], c[3]);
+	quad_idx(b);
 }
 
 void cc_r_area(const float *xy, uint32_t n, float base_y, cc_color_t top, cc_color_t bottom)
 {
-	if (n < 2 || !reserve((n - 1) * 6))
+	if (n < 2 || !reserve(2 * n, (n - 1) * 6))
 		return;
-	for (uint32_t i = 0; i + 1 < n; i++) {
+	const uint32_t b = vbase();
+	for (uint32_t i = 0; i < n; i++) {
 		emit_w(xy[2 * i], xy[2 * i + 1], top);
-		emit_w(xy[2 * i + 2], xy[2 * i + 3], top);
-		emit_w(xy[2 * i + 2], base_y, bottom);
-		emit_w(xy[2 * i], xy[2 * i + 1], top);
-		emit_w(xy[2 * i + 2], base_y, bottom);
 		emit_w(xy[2 * i], base_y, bottom);
+	}
+	for (uint32_t i = 0; i + 1 < n; i++) {
+		const uint32_t T = b + 2 * i;
+		tri(T, T + 2, T + 3);
+		tri(T, T + 3, T + 1);
 	}
 }
 
@@ -1027,41 +1186,37 @@ void cc_r_yspan(const float *ys, const float *xl, const float *xr, uint32_t n, c
 		if (across->pos[k] > us[nu - 1] + 1e-4f && across->pos[k] < 1.0f - 1e-4f)
 			us[nu++] = across->pos[k];
 	us[nu++] = 1.0f;
-	if (!reserve(n * ((nu - 1) * 6 + 12)))
+	const uint32_t W = nu + 4; // vertices a row: the columns, then the fringes (left out, left, right, right out)
+	if (!reserve((n + 1) * W, n * ((nu - 1) * 6 + 12)))
 		return;
+	const uint32_t b = vbase();
+	const cc_color_t white = cc_rgb_hex(0xFFFFFF, 1.0f);
+	cc_color_t cu[CC_GRAD_MAX_STOPS + 2];
+	for (uint32_t k = 0; k < nu; k++)
+		cu[k] = cc_grad_eval(across, us[k]);
+	const cc_color_t e0 = cc_grad_eval(across, 0.0f), e1 = cc_grad_eval(across, 1.0f);
+	for (uint32_t i = 0; i <= n; i++) {
+		const float ya = ys[i];
+		const cc_color_t ta = along ? cc_grad_eval(along, (ya - y0) * iy) : white;
+		const float la = xl[i], ra = xr[i];
+		for (uint32_t k = 0; k < nu; k++)
+			emit_w(la + (ra - la) * us[k], ya, mul(cu[k], ta));
+		const cc_color_t lc = mul(e0, ta), rc = mul(e1, ta);
+		emit_w(la - 1.0f, ya, cc_color_alpha(lc, 0.0f));
+		emit_w(la, ya, lc);
+		emit_w(ra, ya, rc);
+		emit_w(ra + 1.0f, ya, cc_color_alpha(rc, 0.0f));
+	}
 	for (uint32_t i = 0; i < n; i++) {
-		const float ya = ys[i], yb = ys[i + 1];
-		const cc_color_t ta = along ? cc_grad_eval(along, (ya - y0) * iy) : cc_rgb_hex(0xFFFFFF, 1.0f);
-		const cc_color_t tb = along ? cc_grad_eval(along, (yb - y0) * iy) : cc_rgb_hex(0xFFFFFF, 1.0f);
-		const float la = xl[i], lb = xl[i + 1], ra = xr[i], rb = xr[i + 1];
+		const uint32_t A = b + i * W, B = A + W;
 		for (uint32_t k = 0; k + 1 < nu; k++) {
-			const float u0 = us[k], u1 = us[k + 1];
-			const float xa0 = la + (ra - la) * u0, xa1 = la + (ra - la) * u1;
-			const float xb0 = lb + (rb - lb) * u0, xb1 = lb + (rb - lb) * u1;
-			const cc_color_t c0 = cc_grad_eval(across, u0), c1 = cc_grad_eval(across, u1);
-			const cc_color_t a0 = mul(c0, ta), a1 = mul(c1, ta), b0 = mul(c0, tb), b1 = mul(c1, tb);
-			emit_w(xa0, ya, a0);
-			emit_w(xa1, ya, a1);
-			emit_w(xb1, yb, b1);
-			emit_w(xa0, ya, a0);
-			emit_w(xb1, yb, b1);
-			emit_w(xb0, yb, b0);
+			tri(A + k, A + k + 1, B + k + 1);
+			tri(A + k, B + k + 1, B + k);
 		}
-		// 1 px fringes outside both edges.
-		const cc_color_t lc_a = mul(cc_grad_eval(across, 0.0f), ta), lc_b = mul(cc_grad_eval(across, 0.0f), tb);
-		const cc_color_t rc_a = mul(cc_grad_eval(across, 1.0f), ta), rc_b = mul(cc_grad_eval(across, 1.0f), tb);
-		emit_w(la - 1.0f, ya, cc_color_alpha(lc_a, 0.0f));
-		emit_w(la, ya, lc_a);
-		emit_w(lb, yb, lc_b);
-		emit_w(la - 1.0f, ya, cc_color_alpha(lc_a, 0.0f));
-		emit_w(lb, yb, lc_b);
-		emit_w(lb - 1.0f, yb, cc_color_alpha(lc_b, 0.0f));
-		emit_w(ra, ya, rc_a);
-		emit_w(ra + 1.0f, ya, cc_color_alpha(rc_a, 0.0f));
-		emit_w(rb + 1.0f, yb, cc_color_alpha(rc_b, 0.0f));
-		emit_w(ra, ya, rc_a);
-		emit_w(rb + 1.0f, yb, cc_color_alpha(rc_b, 0.0f));
-		emit_w(rb, yb, rc_b);
+		tri(A + nu, A + nu + 1, B + nu + 1);
+		tri(A + nu, B + nu + 1, B + nu);
+		tri(A + nu + 2, A + nu + 3, B + nu + 3);
+		tri(A + nu + 2, B + nu + 3, B + nu + 2);
 	}
 }
 
@@ -1069,19 +1224,27 @@ void cc_r_yspan(const float *ys, const float *xl, const float *xr, uint32_t n, c
 
 void cc_r_image_quad4(const float xy[8], float u0, float v0, float u1, float v1, const cc_color_t c[4])
 {
-	if (!reserve(6))
+	if (!g_rec) {
+		const float x0 = fminf(fminf(xy[0], xy[2]), fminf(xy[4], xy[6]));
+		const float x1 = fmaxf(fmaxf(xy[0], xy[2]), fmaxf(xy[4], xy[6]));
+		const float y0 = fminf(fminf(xy[1], xy[3]), fminf(xy[5], xy[7]));
+		const float y1 = fmaxf(fmaxf(xy[1], xy[3]), fmaxf(xy[5], xy[7]));
+		if (culled_box(x0, y0, x1, y1))
+			return;
+	}
+	if (!reserve(4, 6))
 		return;
 	const float iu = 1.0f / CC_ATLAS_W, iv = 1.0f / CC_ATLAS_H;
 	u0 *= iu;
 	u1 *= iu;
 	v0 *= iv;
 	v1 *= iv;
+	const uint32_t b = vbase();
 	emit(xy[0], xy[1], u0, v0, c[0]);
 	emit(xy[2], xy[3], u1, v0, c[1]);
 	emit(xy[4], xy[5], u1, v1, c[2]);
-	emit(xy[0], xy[1], u0, v0, c[0]);
-	emit(xy[4], xy[5], u1, v1, c[2]);
 	emit(xy[6], xy[7], u0, v1, c[3]);
+	quad_idx(b);
 }
 
 void cc_r_image_quad(const float xy[8], float u0, float v0, float u1, float v1, cc_color_t tint)
@@ -1114,12 +1277,21 @@ void cc_r_glow(float x, float y, float w, float h, float radius, float spread, c
 	const float sx[6] = { x - spread, x, x + r, x + w - r, x + w, x + w + spread };
 	const float sy[6] = { y - spread, y, y + r, y + h - r, y + h, y + h + spread };
 	const float tu[6] = { 0, F, F + R, N - F - R, N - F, N };
-	for (int j = 0; j < 5; j++) {
-		for (int i = 0; i < 5; i++) {
+	if (cc_r_box_culled(sx[0], sy[0], sx[5] - sx[0], sy[5] - sy[0]) || !reserve(36, 25 * 6))
+		return;
+	// The 9-slice as one 6 x 6 grid of shared vertices; cells of zero size are left out.
+	const float iu = 1.0f / CC_ATLAS_W, iv = 1.0f / CC_ATLAS_H;
+	const uint32_t b = vbase();
+	for (int j = 0; j < 6; j++)
+		for (int i = 0; i < 6; i++)
+			emit(sx[i], sy[j], ((float)s.x + tu[i]) * iu, ((float)s.y + tu[j]) * iv, color);
+	for (uint32_t j = 0; j < 5; j++) {
+		for (uint32_t i = 0; i < 5; i++) {
 			if (sx[i + 1] <= sx[i] || sy[j + 1] <= sy[j])
 				continue;
-			cc_r_image(sx[i], sy[j], sx[i + 1] - sx[i], sy[j + 1] - sy[j], (float)s.x + tu[i], (float)s.y + tu[j],
-				(float)s.x + tu[i + 1], (float)s.y + tu[j + 1], color);
+			const uint32_t tl = b + j * 6 + i;
+			tri(tl, tl + 1, tl + 7);
+			tri(tl, tl + 7, tl + 6);
 		}
 	}
 }
@@ -1130,9 +1302,13 @@ void cc_r_glow(float x, float y, float w, float h, float radius, float spread, c
 
 enum {
 	VERTEX_BYTES = sizeof(cc_vertex_t),
-	REGION_BYTES = CC_R_MAX_VERTICES * VERTEX_BYTES,
+	VERTEX_REGION_BYTES = CC_R_MAX_VERTICES * VERTEX_BYTES,
+	INDEX_REGION_BYTES = CC_R_MAX_INDICES * 2,
+	// One frame's vertices, then its indices (both offsets stay 64-byte aligned).
+	REGION_BYTES = VERTEX_REGION_BYTES + INDEX_REGION_BYTES,
 	FENCE_TIMEOUT_MS = 1000,
 };
+CC_STATIC_ASSERT(VERTEX_REGION_BYTES % 64 == 0 && INDEX_REGION_BYTES % 64 == 0, "aligned regions");
 
 CC_STATIC_ASSERT(sizeof(cc_vertex_t) == 32, "vertex layout must match ui.vert");
 
@@ -1250,10 +1426,14 @@ void cc_r_end_frame(void)
 	g_region_fence[g_region] = xsdk_gpu_fence();
 }
 
-static void backend_flush(const cc_vertex_t *vertices, uint32_t count)
+static void backend_flush(const cc_vertex_t *vertices, uint32_t count, const uint16_t *indices, uint32_t index_count)
 {
+	const uint64_t t0 = cc_perf_now();
 	volatile uint32_t *dst =
 		g_gpu_vertices + (g_region * REGION_BYTES + g_frame_vertices * VERTEX_BYTES) / sizeof(uint32_t);
+	// This flush's index list: after the frame's vertex region, on 4 bytes (g_frame_indices is even).
+	volatile uint32_t *idst = g_gpu_vertices +
+		(g_region * REGION_BYTES + VERTEX_REGION_BYTES + g_frame_indices * 2u) / sizeof(uint32_t);
 	// Write-combined GPU memory: never plain stores GCC may merge into unaligned 64-bit ones (xsdk
 	// PITFALLS.md). xsdk's memcpy keeps to the stores that memory takes and, from a source still in
 	// L2 (the batch is 512 KiB and was just written), copies at ~5.5 GB/s where a volatile 32-bit
@@ -1263,6 +1443,12 @@ static void backend_flush(const cc_vertex_t *vertices, uint32_t count)
 	memcpy((void *)(uintptr_t)dst, vertices, (size_t)count * VERTEX_BYTES);
 	const uint32_t address = xsdk_gpu_address(dst);
 	xsdk_gpu_invalidate(address, count * VERTEX_BYTES);
+	// Indices: big-endian 16-bit, as the CPU wrote them (xsdk GUIDE.md, "Indices"); a whole number
+	// of 32-bit words (the pad index after an odd count is never drawn).
+	const uint32_t index_bytes = ((index_count + 1u) & ~1u) * 2u;
+	memcpy((void *)(uintptr_t)idst, indices, index_bytes);
+	const uint32_t index_address = xsdk_gpu_address(idst);
+	xsdk_gpu_invalidate(index_address, index_bytes);
 	// Every flush re-sets all state: xsdk_text_draw or a resolve may have changed any of it.
 	xsdk_gpu_set_shaders(&g_vs, &g_ps);
 	xsdk_built_shader_set_literals(&ui_vert);
@@ -1272,7 +1458,15 @@ static void backend_flush(const cc_vertex_t *vertices, uint32_t count)
 	xsdk_gpu_set_depth_stencil(&g_depth);
 	xsdk_gpu_set_raster(&g_raster);
 	xsdk_gpu_set_vertices(0, address, count * VERTEX_BYTES);
-	xsdk_gpu_draw(XSDK_PRIMITIVE_TRIANGLE_LIST, count);
+	xsdk_gpu_draw_indexed(XSDK_PRIMITIVE_TRIANGLE_LIST, index_address, index_count, false);
+	const uint64_t ticks = cc_perf_now() - t0;
+	g_upload_ticks += ticks;
+	cc_perf_add(CC_PERF_GPU, ticks);
+}
+
+uint64_t cc_r_upload_us(void)
+{
+	return (uint64_t)((float)g_upload_ticks / CC_PERF_TICKS_PER_US);
 }
 
 static void backend_scissor(const float clip[4])
@@ -1312,10 +1506,29 @@ void cc_r_end_frame(void)
 	cc_r_flush();
 }
 
-static void backend_flush(const cc_vertex_t *vertices, uint32_t count)
+static cc_vertex_t g_expanded[CC_R_BATCH_INDICES];
+
+static void backend_flush(const cc_vertex_t *vertices, uint32_t count, const uint16_t *indices, uint32_t index_count)
 {
-	if (cc_r_host_hook.triangles)
-		cc_r_host_hook.triangles(vertices, count, g_clip[g_clip_depth]);
+	if (!cc_r_host_hook.triangles && !cc_r_host_hook.batch)
+		return;
+	// Timed as the GPU hand-off: tools/perf's hook copies into a stand-in for write-combined memory.
+	const uint64_t t0 = cc_perf_now();
+	if (cc_r_host_hook.batch)
+		cc_r_host_hook.batch(vertices, count, indices, index_count);
+	if (cc_r_host_hook.triangles) {
+		for (uint32_t i = 0; i < index_count; i++)
+			g_expanded[i] = vertices[indices[i]];
+		cc_r_host_hook.triangles(g_expanded, index_count, g_clip[g_clip_depth]);
+	}
+	const uint64_t ticks = cc_perf_now() - t0;
+	g_upload_ticks += ticks;
+	cc_perf_add(CC_PERF_GPU, ticks);
+}
+
+uint64_t cc_r_upload_us(void)
+{
+	return (uint64_t)((float)g_upload_ticks / CC_PERF_TICKS_PER_US);
 }
 
 static void backend_scissor(const float clip[4])

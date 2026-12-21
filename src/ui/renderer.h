@@ -19,8 +19,9 @@
 //     scale-in pop-out and the Media Vault's perspective swing;
 //   * hardware scissor (clip stack) for scrolling lists and wipes.
 //
-// The GPU path copies the staged batch into a triple-buffered ring of write-combined GPU memory
-// with aligned 32-bit volatile stores, invalidates it, fences each frame's region before reuse
+// The GPU path copies the staged batch (vertices, then their 16-bit indices) into a triple-buffered
+// ring of write-combined GPU memory with one bulk xsdk memcpy each, invalidates it, draws it with one
+// xsdk_gpu_draw_indexed, fences each frame's region before reuse
 // (xsdk docs/PITFALLS.md) and re-sets all its state on every flush, so xsdk_text_draw (the bitmap
 // fallback font) or a resolve in between never leaves it drawing with someone else's shader.
 //
@@ -37,12 +38,16 @@
 enum {
 	CC_SCREEN_W = 1280,
 	CC_SCREEN_H = 720,
-	CC_R_MAX_VERTICES = 240000, // per frame (the Sequencer page is ~150k; a slide draws two pages)
-	// The CPU staging batch, flushed (one draw) whenever full. Small enough to stay in Xenon's 1 MB
-	// L2 between tessellation and the copy into write-combined memory, and a multiple of 3 below
-	// xsdk_gpu_draw's limit of 65535 vertices a draw (its count is a 16-bit field: a bigger draw
-	// silently loses the high bits on the console).
-	CC_R_BATCH_VERTICES = 16383,
+	// Per frame. Geometry is indexed (16-bit indices): shared corners are stored once, so the
+	// Sequencer page is ~50k vertices and ~150k indices (it was 150k unshared vertices).
+	CC_R_MAX_VERTICES = 131072,
+	CC_R_MAX_INDICES = 393216,
+	// The CPU staging batch, flushed (one indexed draw) whenever either part is full. Small enough to
+	// stay in Xenon's L2 between tessellation and the copy into write-combined memory (256 KiB of
+	// vertices, 64 KiB of indices); vertices addressable by 16-bit indices, and an index count that
+	// is a multiple of 3 below xsdk_gpu_draw_indexed's limit of 65535 indices a draw.
+	CC_R_BATCH_VERTICES = 8192,
+	CC_R_BATCH_INDICES = 32766,
 	CC_R_FRAMES_IN_FLIGHT = 3,
 	CC_GRAD_MAX_STOPS = 8,
 	CC_R_CLIP_DEPTH = 8,
@@ -55,7 +60,8 @@ typedef struct {
 } cc_vertex_t;
 
 typedef struct {
-	uint32_t vertices;
+	uint32_t vertices; // unique vertices uploaded
+	uint32_t indices;  // indices uploaded (triangles x 3)
 	uint32_t draws;
 	uint32_t text_draws;
 	uint32_t glyphs;
@@ -78,8 +84,14 @@ void cc_r_begin_frame(uint32_t width, uint32_t height);
 void cc_r_end_frame(void);
 void cc_r_flush(void);
 const cc_r_stats_t *cc_r_stats(void);
+// Microseconds this frame spent handing batches to the GPU (copy into write-combined memory, the
+// draw packets); on the host, expanding batches for the preview hook.
+uint64_t cc_r_upload_us(void);
 // Text accounting (font.c): one per glyph drawn, so tests can prove the screens carry their text.
 void cc_r_count_glyph(void);
+void cc_r_count_glyphs(uint32_t n);
+// True between cc_r_record_begin and cc_r_record_end.
+bool cc_r_recording(void);
 
 // --- Layer transform ------------------------------------------------------------------------------
 // A 3x3 row-major projective matrix applied to every vertex (x' = (m0 x + m1 y + m2) / w, ...),
@@ -102,6 +114,10 @@ void cc_r_push_clip(float x, float y, float w, float h);
 void cc_r_pop_clip(void);
 // Current clip rectangle (x0, y0, x1, y1).
 void cc_r_current_clip(float out[4]);
+// True when nothing drawn inside the box (layer pixels) could reach the screen: the layer is fully
+// transparent, or the box under an affine layer misses the clip. Callers skip whole widgets with it
+// (never while recording).
+bool cc_r_box_culled(float x, float y, float w, float h);
 
 // --- Gradients ------------------------------------------------------------------------------------
 cc_grad_t cc_grad_solid(cc_color_t c);
@@ -172,12 +188,16 @@ void cc_r_image_quad4(const float xy[8], float u0, float v0, float u1, float v1,
 // drawing the same primitives there would (shapes are translation invariant), at a fraction of the
 // CPU cost: no paths, normals, gradient evaluation or libm. Used for widgets drawn dozens of times
 // a frame with the same look (the Sequencer's 128 step pads). No clip changes while recording.
-// A recording that ran out of room is marked !valid and must not be replayed.
+// A recording that ran out of room (or outgrew one batch) is marked !valid and must not be replayed.
 typedef struct {
 	cc_vertex_t *vertices; // caller's storage
 	uint32_t capacity;
 	uint32_t count;
+	uint16_t *indices;     // caller's storage: triangles, indexing `vertices`
+	uint32_t index_capacity;
+	uint32_t index_count;
 	bool valid;
+	float bounds[4];       // x0, y0, x1, y1 of the recorded vertices (replay culls against the clip)
 } cc_r_recording_t;
 
 void cc_r_record_begin(cc_r_recording_t *rec);
@@ -187,8 +207,11 @@ void cc_r_replay(const cc_r_recording_t *rec, float dx, float dy);
 #if !defined(__XSDK__)
 // Host builds only: receives everything the renderer would draw (tools/preview rasterises it into a
 // PNG of the UI on a PC). clip is the scissor rectangle (x0, y0, x1, y1) in pixels.
+// The indexed batch is expanded back into a plain triangle list for `triangles` (count = indices);
+// `batch` (tools/perf) receives it as the console's flush does: vertices and 16-bit indices.
 typedef struct {
 	void (*triangles)(const cc_vertex_t *vertices, uint32_t count, const float clip[4]);
+	void (*batch)(const cc_vertex_t *vertices, uint32_t count, const uint16_t *indices, uint32_t index_count);
 } cc_r_host_hook_t;
 extern cc_r_host_hook_t cc_r_host_hook;
 #endif

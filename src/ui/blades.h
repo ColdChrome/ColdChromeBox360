@@ -16,13 +16,13 @@
 //   Media Vault          12_MEDIA_VAULT_LAUNCHER_BLADE.png            Start
 //   (*) the files' contents don't match their names; the mapping above follows the pictures.
 //
-// Motion follows video_refs/ measured at 24 fps: RB slides the content in from the right while
-// the old content leaves left (0.92 s, an ease-in-out quad fitted to the frames), LB sweeps a
-// chrome blade across left to right (1.1 s), the tab fan re-orders with the same curve, the Quick
-// Menu pops out of the top-left tab corner (scale 0.35 -> 1, cubic-out, 0.55 s) over a dimmed
-// backdrop, toasts slide in from the right (cubic-out), undo/redo flash the cells they touched, and
-// the Media Vault swings in like a door from the right edge (perspective, 1.15 s).
-//
+// Motion follows video_refs/ in shape (RB slides the content in from the right while the old
+// content leaves left, LB sweeps a chrome blade across left to right, the tab fan re-orders with the
+// same curve, the Quick Menu pops out of the top-left tab corner (scale 0.35 -> 1) over a dimmed
+// backdrop, toasts slide in from the right, undo/redo flash the cells they touched, and the Media
+// Vault swings in like a door from the right edge), at the Xbox 360 dashboard's pace: every move
+// is a fast-start cubic ease-out of a quarter second or less, timed by measured frame time, and
+// input is never locked while one runs (a new press re-targets from where it is).
 // The UI owns the authoritative song (Core 0) and publishes it to Core 1 after every edit.
 #ifndef CC_BLADES_H
 #define CC_BLADES_H
@@ -66,13 +66,26 @@ typedef enum {
 	CC_TRANS_SWEEP, // LB: a chrome blade sweeps left to right, revealing the new content
 } cc_transition_t;
 
-// Measured from video_refs (see blades.c for the frame numbers).
-#define CC_BLADE_SLIDE_SECONDS 0.92f
-#define CC_BLADE_SWEEP_SECONDS 1.10f
-#define CC_QM_POP_SECONDS 0.55f
-#define CC_TOAST_SECONDS 0.45f
-#define CC_VAULT_SECONDS 1.15f
+// Dashboard-paced (the reference videos' 0.9-1.2 s moves read as lag on the console).
+#define CC_BLADE_SLIDE_SECONDS 0.24f
+#define CC_BLADE_SWEEP_SECONDS 0.28f
+#define CC_QM_POP_SECONDS 0.20f
+#define CC_QM_CLOSE_SECONDS 0.14f
+#define CC_TOAST_SECONDS 0.25f
+#define CC_VAULT_SECONDS 0.32f
+#define CC_VAULT_CLOSE_SECONDS 0.22f
 #define CC_FLASH_SECONDS 0.60f
+// trans_t at which a blade move is half way (cc_blade_ease(t) = 0.5): previews and tests use it to
+// show the same mid-transition frame whatever the curve.
+#define CC_BLADE_T_HALF 0.2062995f
+
+// The blade slide / sweep / tab fan curve: cubic ease-out (fast start, soft landing).
+static inline float cc_blade_ease(float t)
+{
+	t = t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t;
+	const float u = 1.0f - t;
+	return 1.0f - u * u * u;
+}
 
 enum {
 	CC_QM_ITEMS = 8,
@@ -196,6 +209,10 @@ typedef struct {
 	uint32_t pick_sel, pick_count, pick_stage; // stage 1: LOAD's project list
 	uint8_t pick_dev[8];      // cc_project_device indices of present drives
 	bool pick_bundle;
+	// Seconds since the previous input poll (main.c sets it before cc_blades_input): held-stick
+	// edits and macros move by time, not by frame, so a late frame never slows them.
+	float frame_dt;
+	bool perf_hud_toggled;    // Back held + RS click this poll (main.c toggles the perf HUD)
 } cc_ui_t;
 
 void cc_blades_init(cc_ui_t *ui);
@@ -211,6 +228,9 @@ void cc_blades_show(cc_ui_t *ui, cc_view_t view);
 // Deterministic demo state for screenshots (tools/preview): meters, playhead, selections as in the
 // reference renders.
 void cc_blades_demo_state(cc_ui_t *ui);
+// Waits (sleeping) for the UI's background file job (Quick Save, the Arranger picker's save / load /
+// listing / drive probe) and applies its result; for tests and shutdown. False on timeout.
+bool cc_blades_io_wait(cc_ui_t *ui, uint32_t timeout_ms);
 // Quick Save (.x360g): cc_project_quick_save (storage). Returns success; path_out gets the path.
 bool cc_ui_quick_save(const cc_song_t *song, char *path_out, uint32_t path_size);
 

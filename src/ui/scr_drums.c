@@ -62,7 +62,7 @@ void drums_input(cc_ui_t *ui, const cc_pad_state_t *pad)
 	if (cc_pad_held(pad, CC_BTN_A) && fabsf(pad->ls.y) > 0.15f) {
 		ui->a_edit = true; // the stick edits instead of driving the filter macro
 		begin_param_edit(ui, ui->drum_voice, cc_engine_param_name(ui->drum_voice, ui->drum_param));
-		tr->params[ui->drum_param] = cc_clamp01(tr->params[ui->drum_param] + pad->ls.y * 0.015f);
+		tr->params[ui->drum_param] = cc_clamp01(tr->params[ui->drum_param] + pad->ls.y * 0.015f * ui_rate_scale(ui));
 		ui_mark_dirty(ui);
 	}
 	if (pad->released & CC_BTN_A) {
@@ -262,7 +262,7 @@ void synth_input(cc_ui_t *ui, const cc_pad_state_t *pad)
 		ui->a_edit = true;
 		const uint32_t p = map[ui->synth_param % 7];
 		begin_param_edit(ui, track, cc_engine_param_name(track, p));
-		tr->params[p] = cc_clamp01(tr->params[p] + pad->ls.y * 0.015f);
+		tr->params[p] = cc_clamp01(tr->params[p] + pad->ls.y * 0.015f * ui_rate_scale(ui));
 		ui_mark_dirty(ui);
 	}
 	if (pad->released & CC_BTN_A) {

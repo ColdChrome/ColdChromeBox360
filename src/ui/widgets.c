@@ -285,7 +285,8 @@ void w_divider(float x, float y, float w)
 enum {
 	LOOK_KEY_FLOATS = 24,
 	LOOK_SLOTS = 24,
-	LOOK_VERTICES = 2400,
+	LOOK_VERTICES = 1200,
+	LOOK_INDICES = 3000,
 };
 
 typedef struct {
@@ -296,6 +297,7 @@ typedef struct {
 
 static look_t g_looks[LOOK_SLOTS];
 static cc_vertex_t g_look_storage[LOOK_SLOTS][LOOK_VERTICES];
+static uint16_t g_look_index_storage[LOOK_SLOTS][LOOK_INDICES];
 static uint32_t g_look_clock;
 static uint32_t g_look_hits, g_look_records, g_look_fallbacks;
 
@@ -346,10 +348,103 @@ static look_t *look_get(const look_key_t *k, bool *fresh)
 	victim->stamp = g_look_clock;
 	victim->rec.vertices = g_look_storage[victim - g_looks];
 	victim->rec.capacity = LOOK_VERTICES;
+	victim->rec.indices = g_look_index_storage[victim - g_looks];
+	victim->rec.index_capacity = LOOK_INDICES;
 	victim->rec.valid = false;
 	g_look_records++;
 	*fresh = true;
 	return victim;
+}
+
+// --- Cached blocks: record a whole piece of chrome once, replay it until its inputs change ----------------
+//
+// For pieces drawn every frame whose look is a pure function of a few numbers (a tab band's position,
+// colour and alpha; a footer's view and mode flags) and the theme: the caller names those numbers as
+// the key, the theme blend is added, and the block's geometry is recorded where it is drawn and
+// replayed in place (bit-for-bit the vertices drawing it would emit) until the key changes. Text
+// and looks inside take their direct paths while recording; the glyph count is replayed too.
+enum {
+	BLOCK_SLOTS = 64,
+	BLOCK_KEY = 24,
+	BLOCK_VERTICES = 65536,
+	BLOCK_INDICES = 196608,
+};
+
+typedef struct {
+	uint32_t gen;
+	uint32_t n;
+	float key[BLOCK_KEY];
+	uint32_t stamp;
+	uint32_t glyphs;
+	cc_r_recording_t rec;
+} block_t;
+
+static block_t g_blocks[BLOCK_SLOTS];
+static cc_vertex_t g_block_v[BLOCK_VERTICES];
+static uint16_t g_block_i[BLOCK_INDICES];
+static uint32_t g_block_vused, g_block_iused, g_block_gen = 1, g_block_clock;
+static uint32_t g_block_hits, g_block_records;
+
+void ui_block_stats(uint32_t *hits, uint32_t *records)
+{
+	*hits = g_block_hits;
+	*records = g_block_records;
+}
+
+void ui_cached(const float *key, uint32_t n, void (*draw)(const void *ctx), const void *ctx)
+{
+	if (n + 1 > BLOCK_KEY || cc_r_recording()) {
+		draw(ctx);
+		return;
+	}
+	float k[BLOCK_KEY];
+	memcpy(k, key, n * sizeof *k);
+	k[n++] = cc_theme_blend();
+	g_block_clock++;
+	block_t *victim = NULL;
+	for (uint32_t i = 0; i < BLOCK_SLOTS; i++) {
+		block_t *b = &g_blocks[i];
+		if (b->gen == g_block_gen && b->n == n && memcmp(b->key, k, n * sizeof *k) == 0) {
+			b->stamp = g_block_clock;
+			g_block_hits++;
+			cc_r_count_glyphs(b->glyphs);
+			cc_r_replay(&b->rec, 0.0f, 0.0f);
+			return;
+		}
+		if (!victim || (victim->gen == g_block_gen && (b->gen != g_block_gen || b->stamp < victim->stamp)))
+			victim = b;
+	}
+	// Room for one batch's worth; otherwise the arena starts over (blocks re-record as they are drawn).
+	if (g_block_vused + CC_R_BATCH_VERTICES > BLOCK_VERTICES || g_block_iused + CC_R_BATCH_INDICES > BLOCK_INDICES) {
+		g_block_gen++;
+		g_block_vused = g_block_iused = 0;
+		victim = &g_blocks[0];
+	}
+	cc_r_recording_t *rec = &victim->rec;
+	rec->vertices = g_block_v + g_block_vused;
+	rec->capacity = CC_R_BATCH_VERTICES;
+	rec->indices = g_block_i + g_block_iused;
+	rec->index_capacity = CC_R_BATCH_INDICES;
+	const uint32_t glyphs0 = cc_r_stats()->glyphs;
+	cc_r_record_begin(rec);
+	draw(ctx);
+	cc_r_record_end();
+	const uint32_t glyphs = cc_r_stats()->glyphs - glyphs0;
+	if (!rec->valid) {
+		victim->gen = 0;
+		cc_r_count_glyphs(0u - glyphs); // counted while recording; drawn (and counted) again below
+		draw(ctx);
+		return;
+	}
+	g_block_vused += rec->count;
+	g_block_iused += rec->index_count;
+	victim->gen = g_block_gen;
+	victim->n = n;
+	memcpy(victim->key, k, n * sizeof *k);
+	victim->stamp = g_block_clock;
+	victim->glyphs = glyphs;
+	g_block_records++;
+	cc_r_replay(rec, 0.0f, 0.0f);
 }
 
 static void w_step_draw(float x, float y, float w, float h, ui_step_t kind, float glow);
@@ -375,6 +470,12 @@ void w_step(float x, float y, float w, float h, ui_step_t kind, float glow, floa
 	key_c(&k, off ? t->step_off_bottom : kind == STEP_LIME ? t->lime_hi : kind == STEP_CYAN ? t->cyan_hi
 		: t->amber_hi);
 	key_c(&k, t->step_border);
+	if (cc_r_recording()) { // inside a cached block (ui_cached): no nested recording
+		w_step_draw(x, y, w, h, kind, glow);
+		if (flash > 0.0f)
+			w_step_flash_over(x, y, w, h, flash);
+		return;
+	}
 	bool fresh;
 	look_t *l = look_get(&k, &fresh);
 	if (fresh) {
@@ -498,6 +599,13 @@ static void knob_layer(float cx, float cy, float r, bool big, bool body)
 		key_c(&k, t->knob_bottom);
 	} else {
 		key_c(&k, t->knob_track);
+	}
+	if (cc_r_recording()) { // inside a cached block (ui_cached): no nested recording
+		if (body)
+			knob_body(cx, cy, r, big);
+		else
+			knob_track(cx, cy, r, big);
+		return;
 	}
 	bool fresh;
 	look_t *l = look_get(&k, &fresh);

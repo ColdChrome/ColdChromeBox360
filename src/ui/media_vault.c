@@ -89,6 +89,20 @@ static bool dvd_vob(const char *folder, char *out, size_t n)
 	return cc_path_join(out, n, folder, k_try[0]);
 }
 
+static char g_vob_folder[CC_PATH_MAX], g_vob_title[64], g_vob_path[CC_PATH_MAX];
+
+static void vob_run(void)
+{
+	dvd_vob(g_vob_folder, g_vob_path, sizeof g_vob_path);
+}
+
+void ui_open_movie(cc_ui_t *ui, const char *path, const char *title);
+
+static void vob_done(cc_ui_t *ui)
+{
+	ui_open_movie(ui, g_vob_path, g_vob_title);
+}
+
 void ui_open_movie(cc_ui_t *ui, const char *path, const char *title)
 {
 	char msg[128];
@@ -112,9 +126,15 @@ static void local_actions(cc_ui_t *ui, const cc_pad_state_t *pad, uint32_t sel)
 	char msg[160];
 	if (cc_pad_pressed(pad, CC_BTN_A)) {
 		if (cat == CC_VAULT_DVDS && e) {
-			char vob[CC_PATH_MAX];
-			dvd_vob(e->path, vob, sizeof vob);
-			ui_open_movie(ui, vob, e->title);
+			// Finding the VOB stats the disc / drive (a spinning DVD can take a while): on the worker.
+			if (ui_io_busy()) {
+				ui_set_status(ui, "Busy - a save or load is still running");
+			} else {
+				cc_str_copy(g_vob_folder, sizeof g_vob_folder, e->path);
+				cc_str_copy(g_vob_title, sizeof g_vob_title, e->title);
+				ui_set_status(ui, "Opening movie...");
+				ui_io_start(ui, vob_run, vob_done);
+			}
 		} else if (cat == CC_VAULT_CDS && e) {
 			// An album opens in the Crate Digger (its tracks as AUDIO BANKS rows).
 			cc_storage_select_path(e->path);

@@ -317,14 +317,14 @@ int main(int argc, char **argv)
 				ui.prev_view = CC_VIEW_SONG_PLAYER;
 				ui.view = CC_VIEW_SEQUENCER;
 				ui.transition = CC_TRANS_SLIDE;
-				ui.trans_t = 0.5f;
+				ui.trans_t = CC_BLADE_T_HALF;
 				break;
 			case 4:
 				cc_blades_show(&ui, CC_VIEW_DRUM_SYNTHS);
 				ui.prev_view = CC_VIEW_DRUM_SYNTHS;
 				ui.view = CC_VIEW_SEQUENCER;
 				ui.transition = CC_TRANS_SWEEP;
-				ui.trans_t = 0.5f;
+				ui.trans_t = CC_BLADE_T_HALF;
 				break;
 			default:
 				cc_ui_data_extraction_reset(true, 0.68f);

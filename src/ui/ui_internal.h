@@ -20,6 +20,14 @@
 
 #define CC_DEG (3.14159265f / 180.0f)
 
+// Per-poll rates were tuned at 60 polls a second: this scales them by the measured poll interval
+// (1 at 60 fps, clamped so a long hitch doesn't jump a value end to end).
+static inline float ui_rate_scale(const cc_ui_t *ui)
+{
+	const float k = ui->frame_dt * 60.0f;
+	return k < 0.0f ? 0.0f : k > 6.0f ? 6.0f : k;
+}
+
 static inline cc_color_t rgb(uint32_t hex)
 {
 	return cc_rgb_hex(hex, 1.0f);
@@ -90,6 +98,23 @@ typedef enum {
 void w_step(float x, float y, float w, float h, ui_step_t kind, float glow, float flash);
 // Look cache counters (widgets.c): replays, recordings, and recordings that overflowed and drew directly.
 void ui_look_stats(uint32_t *hits, uint32_t *records, uint32_t *fallbacks);
+// Cached block (widgets.c): draw() is recorded once per distinct key (+ the theme blend) and replayed
+// in place after that. draw() must depend on nothing but the key and the theme, and must not change
+// the layer, alpha or clip.
+void ui_cached(const float *key, uint32_t n, void (*draw)(const void *ctx), const void *ctx);
+void ui_block_stats(uint32_t *hits, uint32_t *records);
+
+// --- File I/O off Core 0 (blades.c) ------------------------------------------------------------------------
+// Saves, loads, directory listings and drive probes started from input handlers run as a job on the
+// storage worker (Core 2), never on the UI thread: run() there, then done() on Core 0 from
+// cc_blades_update once it finished. One job at a time; ui_io_start returns false while one runs.
+// Without a running worker (start-up, host tests) run() and done() happen inline, as before.
+typedef void (*ui_io_run_t)(void);
+typedef void (*ui_io_done_t)(cc_ui_t *ui);
+bool ui_io_start(cc_ui_t *ui, ui_io_run_t run, ui_io_done_t done);
+bool ui_io_busy(void);
+bool ui_io_on_worker(void); // inside run(): true on the worker
+void ui_io_poll(cc_ui_t *ui);
 void w_cursor(float x, float y, float w, float h, float r, float time);
 // Rotary knob: value 0..1 over a 270-degree sweep; arc shows the value in `arc`.
 void w_knob(float cx, float cy, float r, float value, cc_color_t arc, bool big);

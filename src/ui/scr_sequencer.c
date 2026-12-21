@@ -158,10 +158,10 @@ void seq_input(cc_ui_t *ui, const cc_pad_state_t *pad)
 		if (fabsf(y) > 0.2f || fabsf(x) > 0.2f) {
 			ui->a_moved = true;
 			if (ui->cursor_step >= CC_STEPS_MAX)
-				edit_knob(ui, ui->cursor_track, ui->cursor_step - CC_STEPS_MAX, y * 0.02f);
+				edit_knob(ui, ui->cursor_track, ui->cursor_step - CC_STEPS_MAX, y * 0.02f * ui_rate_scale(ui));
 			else if (p->steps[ui->cursor_track][ui->cursor_step].velocity)
-				edit_step(ui, ui->cursor_track, ui->cursor_step, fabsf(y) > 0.2f ? y * 2.5f : 0.0f,
-					fabsf(x) > 0.2f ? x * 0.07f : 0.0f);
+				edit_step(ui, ui->cursor_track, ui->cursor_step, fabsf(y) > 0.2f ? y * 2.5f * ui_rate_scale(ui) : 0.0f,
+					fabsf(x) > 0.2f ? x * 0.07f * ui_rate_scale(ui) : 0.0f);
 		}
 	}
 	if (ui->a_edit && (pad->released & CC_BTN_A)) {

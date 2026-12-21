@@ -52,6 +52,9 @@ static const char *const k_pick_title[PICK_ACTIONS] = { "SAVE PROJECT", "LOAD PR
 static char g_files[PICK_MAX_FILES][64];
 static uint32_t g_file_count;
 
+// Every file operation of the picker - probing which drives are present, listing a drive's projects,
+// saving and loading - runs on the storage worker (ui_io_start), never in the input handler: a stat of
+// an absent USB port or a write to the HDD can take tens of milliseconds, a dropped frame or more.
 static bool drive_present(cc_drive_t d)
 {
 	if (d == CC_DRIVE_GAME)
@@ -63,16 +66,57 @@ static bool drive_present(cc_drive_t d)
 	return cc_vfs_stat(root, &size, &dir) && dir;
 }
 
+// Present picker devices, as a bit per cc_project_device index: game: until the first probe lands.
+static uint32_t g_drive_mask;
+static bool g_drive_mask_known;
+static uint32_t g_probe_mask;
+
+static void drives_from_mask(cc_ui_t *ui, uint32_t mask)
+{
+	ui->pick_count = 0;
+	for (uint32_t i = 0; i < cc_project_device_count() && ui->pick_count < 8; i++)
+		if ((mask >> i) & 1u)
+			ui->pick_dev[ui->pick_count++] = (uint8_t)i;
+}
+
+static void probe_run(void)
+{
+	uint32_t mask = 0;
+	for (uint32_t i = 0; i < cc_project_device_count() && i < 32; i++)
+		if (drive_present(cc_project_device(i)))
+			mask |= 1u << i;
+	g_probe_mask = mask;
+}
+
+static void probe_done(cc_ui_t *ui)
+{
+	g_drive_mask = g_probe_mask;
+	g_drive_mask_known = true;
+	if (ui->pick_open && !ui->pick_stage) {
+		// Keep the highlighted drive under the cursor as entries appear or go.
+		const uint8_t was = ui->pick_count ? ui->pick_dev[ui->pick_sel % ui->pick_count] : 0;
+		drives_from_mask(ui, g_drive_mask);
+		ui->pick_sel = 0;
+		for (uint32_t i = 0; i < ui->pick_count; i++)
+			if (ui->pick_dev[i] == was)
+				ui->pick_sel = i;
+	}
+}
+
 static void pick_open(cc_ui_t *ui, uint32_t action)
 {
 	ui->pick_open = true;
 	ui->pick_action = action;
 	ui->pick_sel = 0;
 	ui->pick_stage = 0;
-	ui->pick_count = 0;
-	for (uint32_t i = 0; i < cc_project_device_count() && ui->pick_count < 8; i++)
-		if (drive_present(cc_project_device(i)))
-			ui->pick_dev[ui->pick_count++] = (uint8_t)i;
+	if (!g_drive_mask_known) {
+		for (uint32_t i = 0; i < cc_project_device_count() && i < 32; i++)
+			if (cc_project_device(i) == CC_DRIVE_GAME)
+				g_drive_mask |= 1u << i;
+	}
+	// Last known drives now; a fresh probe updates the list when it lands (USB sticks come and go).
+	drives_from_mask(ui, g_drive_mask);
+	ui_io_start(ui, probe_run, probe_done);
 }
 
 // "Song Name" -> "Song_Name" (FATX-safe base name).
@@ -81,64 +125,118 @@ static void song_file_name(const cc_song_t *s, char *out, size_t n)
 	cc_fatx_name(s->name[0] ? s->name : "Untitled", out, n, 32);
 }
 
-static void list_projects(const char *dir)
+static uint32_t g_drive_sel; // the drive LOAD's file list (stage 1) came from
+
+// The job's inputs and results (the worker owns them between ui_io_start and done()).
+static struct {
+	char dir[CC_PATH_MAX], name[40], path[CC_PATH_MAX];
+	bool bundle;
+	const cc_sample_t *const *slots;
+	cc_song_t song; // SAVE: a snapshot of the song; LOAD: the decoded song
+	cc_project_result_t result;
+	char files[PICK_MAX_FILES][64];
+	uint32_t file_count;
+} g_job;
+
+static void list_run(void)
 {
-	g_file_count = 0;
+	g_job.file_count = 0;
 	cc_dir_t d;
-	if (!cc_dir_open(&d, dir))
+	if (!cc_dir_open(&d, g_job.dir))
 		return;
 	cc_dirent_t e;
-	while (g_file_count < PICK_MAX_FILES && cc_dir_next(&d, &e))
+	while (g_job.file_count < PICK_MAX_FILES && cc_dir_next(&d, &e))
 		if (!e.is_dir && (cc_path_has_ext(e.name, ".x360g") || cc_path_has_ext(e.name, ".x360gb")))
-			cc_str_copy(g_files[g_file_count++], sizeof g_files[0], e.name);
+			cc_str_copy(g_job.files[g_job.file_count++], sizeof g_job.files[0], e.name);
 	cc_dir_close(&d);
 }
 
-static uint32_t g_drive_sel; // the drive LOAD's file list (stage 1) came from
+static void list_done(cc_ui_t *ui)
+{
+	memcpy(g_files, g_job.files, sizeof g_files);
+	g_file_count = g_job.file_count;
+	if (ui->pick_open && ui->pick_action == PICK_LOAD) {
+		ui->pick_stage = 1;
+		ui->pick_sel = 0;
+	}
+}
+
+static void save_run(void)
+{
+	g_job.result = cc_project_save(&g_job.song, g_job.dir, g_job.name, g_job.bundle, g_job.slots, g_job.path,
+		sizeof g_job.path);
+}
+
+static void save_done(cc_ui_t *ui)
+{
+	char msg[160];
+	if (g_job.result == CC_PROJECT_OK)
+		cc_fmt(msg, sizeof msg, "Saved %s", g_job.path);
+	else
+		cc_fmt(msg, sizeof msg, "Save failed (%s): %s\\%s", cc_project_result_name(g_job.result), g_job.dir, g_job.name);
+	ui_set_status(ui, msg);
+}
+
+static void load_run(void)
+{
+	// On the worker a bundle's samples are queued for Core 0's cc_slot_flush (cc_storage_tick).
+	g_job.result = cc_project_load_ex(g_job.path, &g_job.song, true, ui_io_on_worker());
+}
+
+static void load_done(cc_ui_t *ui)
+{
+	char msg[160];
+	if (g_job.result == CC_PROJECT_OK) {
+		ui_end_edit(ui);
+		ui->song = g_job.song;
+		cc_history_init(); // the old song's history doesn't apply to the loaded one
+		ui->arr_block = 0;
+		ui_publish(ui);
+		cc_fmt(msg, sizeof msg, "Loaded %s", g_job.path);
+	} else {
+		cc_fmt(msg, sizeof msg, "Load failed (%s): %s", cc_project_result_name(g_job.result), g_job.path);
+	}
+	ui_set_status(ui, msg);
+}
 
 static void pick_confirm(cc_ui_t *ui)
 {
-	char dir[CC_PATH_MAX], path[CC_PATH_MAX], msg[160], name[40];
+	char dir[CC_PATH_MAX], msg[160], name[40];
 	if (!ui->pick_count)
 		return;
+	if (ui_io_busy()) {
+		ui_set_status(ui, "Busy - the last save or load is still running");
+		return;
+	}
 	const uint32_t drive = ui->pick_stage ? g_drive_sel : ui->pick_sel;
 	cc_project_device_dir(ui->pick_dev[drive % ui->pick_count], dir, sizeof dir);
 	song_file_name(&ui->song, name, sizeof name);
 	switch (ui->pick_action) {
-	case PICK_SAVE: {
-		const cc_project_result_t r = cc_project_save(&ui->song, dir, name, ui->pick_bundle,
-			ui->pick_bundle ? cc_slot_table() : NULL, path, sizeof path);
-		if (r == CC_PROJECT_OK)
-			cc_fmt(msg, sizeof msg, "Saved %s", path);
-		else
-			cc_fmt(msg, sizeof msg, "Save failed (%s): %s\\%s", cc_project_result_name(r), dir, name);
+	case PICK_SAVE:
+		cc_str_copy(g_job.dir, sizeof g_job.dir, dir);
+		cc_str_copy(g_job.name, sizeof g_job.name, name);
+		g_job.bundle = ui->pick_bundle;
+		g_job.slots = ui->pick_bundle ? cc_slot_table() : NULL;
+		g_job.song = ui->song;
 		ui->pick_open = false;
-		break;
-	}
-	case PICK_LOAD: {
+		ui_set_status(ui, "Saving...");
+		ui_io_start(ui, save_run, save_done);
+		return;
+	case PICK_LOAD:
 		if (ui->pick_stage == 0) {
-			// Stage 1: the drive's projects.
-			list_projects(dir);
+			// Stage 1: the drive's projects (the list opens when the listing lands).
+			cc_str_copy(g_job.dir, sizeof g_job.dir, dir);
 			g_drive_sel = ui->pick_sel;
-			ui->pick_stage = 1;
-			ui->pick_sel = 0;
+			ui_io_start(ui, list_run, list_done);
 			return;
 		}
 		if (!g_file_count)
 			return;
-		cc_path_join(path, sizeof path, dir, g_files[ui->pick_sel % g_file_count]);
-		const cc_project_result_t r = cc_project_load(path, &ui->song, true);
-		if (r == CC_PROJECT_OK) {
-			cc_history_init(); // the old song's history doesn't apply to the loaded one
-			ui->arr_block = 0;
-			ui_publish(ui);
-			cc_fmt(msg, sizeof msg, "Loaded %s", path);
-		} else {
-			cc_fmt(msg, sizeof msg, "Load failed (%s): %s", cc_project_result_name(r), path);
-		}
+		cc_path_join(g_job.path, sizeof g_job.path, dir, g_files[ui->pick_sel % g_file_count]);
 		ui->pick_open = false;
-		break;
-	}
+		ui_set_status(ui, "Loading...");
+		ui_io_start(ui, load_run, load_done);
+		return;
 	default: {
 		cc_bounce_opts_t o;
 		cc_bounce_default_opts(&o, &ui->song);

@@ -12,9 +12,13 @@
 //   6. xsdk audio client and the feeder on hw thread 2: it reads the exchange from its first block,
 //      so the exchange must be initialised before it starts (cc_song_exchange_init rewrites all
 //      three slots and the reader's index, which would race a running feeder)
-//   7. 60 FPS main loop paced by xsdk_present_begin (vblank), until Back + Start
+//   7. 60 FPS main loop paced by xsdk_present_begin (vblank), until Back + Start. Two front buffers
+//      at swap interval 1: the lowest latency xsdk's presentation offers (a frame is on screen the
+//      vblank after it is drawn), with the whole 16.7 ms for the CPU frame. Input is polled after
+//      present_begin, right before the update that uses it. Back held + RS click shows the perf HUD.
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 #include "audio/audio_thread.h"
@@ -28,6 +32,7 @@
 #include "net/peer_stream.h"
 #include "storage/storage.h"
 #include "ui/blades.h"
+#include "ui/perf_hud.h"
 #include "ui/renderer.h"
 #include "ui/theme.h"
 
@@ -39,6 +44,9 @@
 
 enum {
 	SPLASH_MS = 1500,
+	// Double buffering at 60 Hz: present_begin hands out the buffer that just left the screen, so a
+	// frame drawn now shows at the next vblank. A third buffer would only add a frame of latency
+	// while the CPU frame fits in 16.7 ms (tools/perf; the HUD shows it on the console).
 	BUFFERS = 2,
 	SWAP_INTERVAL = 1,
 	// The Guide's first opening held a frame up 2.7 s (xsdk docs/HARDWARE.md, milestone 37).
@@ -139,8 +147,8 @@ int main(void)
 	cc_audio_meter_t meter;
 	memset(&meter, 0, sizeof meter);
 	bool checked_audio = false;
-	// Frame CPU time (input + update + tessellation + GPU submission, between present_begin and
-	// present_end): the average and worst over each stats period. Over ~16 ms means missed vblanks.
+	// Frame CPU time (present_begin returned .. present_end returned): the average and worst over each
+	// stats period, and the same per phase (perf_hud.h). Over ~16 ms means missed vblanks.
 	uint64_t cpu_sum_us = 0, cpu_max_us = 0, draw_max_us = 0;
 	uint32_t cpu_frames = 0, last_missed = 0, overflow_frames = 0;
 	for (uint32_t frame = 0;; frame++) {
@@ -150,39 +158,68 @@ int main(void)
 			CC_LOG_STATUS("main", "xsdk_present_begin", status);
 			break;
 		}
+		// The frame starts the moment a buffer is free (vblank): everything below has the whole 16.7 ms.
+		uint64_t mark = cc_perf_now();
+		const uint64_t frame_start = mark;
 		const uint64_t now_us = cc_time_us();
 		const uint64_t work_start_us = now_us;
 		float dt = (float)(now_us - last_us) * 1.0e-6f;
 		last_us = now_us;
 		if (dt > 0.1f)
 			dt = 0.1f; // after the Guide or a hitch, don't jump animations
+#define PHASE(p)                                                                                                       \
+	do {                                                                                                               \
+		const uint64_t t_ = cc_perf_now();                                                                             \
+		cc_perf_add((p), t_ - mark);                                                                                   \
+		mark = t_;                                                                                                     \
+	} while (0)
 
-		cc_input_poll();
 		// Storage and peers first: worker results and peer snapshots land before input and drawing.
 		cc_storage_tick();
+		PHASE(CC_PERF_STORAGE);
 		cc_peer_tick();
+		PHASE(CC_PERF_NET);
+		// Input as late as possible before the update that acts on it (the lowest input latency).
+		cc_input_poll();
+		ui.frame_dt = dt;
 		if (cc_blades_input(&ui, cc_input_primary())) {
 			xsdk_present_end();
 			break;
 		}
+		PHASE(CC_PERF_INPUT);
 		const bool have_meter = cc_audio_poll_meter(&meter);
 		cc_theme_update(dt);
 		cc_blades_update(&ui, dt, have_meter ? &meter : NULL);
+		PHASE(CC_PERF_UPDATE);
 
 		const uint64_t draw_start_us = cc_time_us();
-		cc_r_begin_frame(width, height);
-		cc_blades_draw(&ui);
+		cc_r_begin_frame(width, height); // waits for the GPU only if it is 3 frames behind
+		PHASE(CC_PERF_PRESENT);
+		cc_blades_draw(&ui); // times its own draw phases
+		mark = cc_perf_now();
 		cc_r_end_frame();
 		xsdk_gpu_resolve(address, width, height, CLEAR_ARGB);
 		xsdk_present_end();
+		PHASE(CC_PERF_PRESENT);
+#undef PHASE
+		cc_perf_add(CC_PERF_FRAME, mark - frame_start);
+		cc_perf_frame_end();
 		const uint64_t work_end_us = cc_time_us();
 		const uint64_t cpu_us = work_end_us - work_start_us;
 		cpu_sum_us += cpu_us;
 		cpu_frames++;
 		cpu_max_us = cpu_us > cpu_max_us ? cpu_us : cpu_max_us;
 		draw_max_us = work_end_us - draw_start_us > draw_max_us ? work_end_us - draw_start_us : draw_max_us;
-		if (cc_r_stats()->overflows)
+		const cc_r_stats_t *frame_stats = cc_r_stats();
+		if (frame_stats->overflows)
 			overflow_frames++; // geometry dropped: the renderer's per-frame vertex cap was hit
+		if (cc_perf_hud_visible()) {
+			XsdkPresentStats hs;
+			xsdk_present_stats(&hs);
+			const cc_perf_hud_info_t info = { frame_stats->vertices, frame_stats->indices, frame_stats->draws,
+				(uint32_t)hs.missed, overflow_frames };
+			cc_perf_hud_set_info(&info);
+		}
 
 		if (!checked_audio && frame == 120) {
 			checked_audio = true;
@@ -198,14 +235,29 @@ int main(void)
 			const cc_r_stats_t *rs = cc_r_stats();
 			CC_LOGI("perf",
 				"frame %u: cpu avg %.2f ms max %.2f ms (draw max %.2f), missed vblanks +%u (total %u, late %u), "
-				"present wait max %u us; %u vertices, %u draws, %u overflow frames; dsp %.1f%%, voices %u, xrun %u, "
-				"cmd drops %u, meter drops %u, view %s",
+				"present wait max %u us; %u vertices, %u indices, %u draws, %u overflow frames; dsp %.1f%%, "
+				"voices %u, xrun %u, cmd drops %u, meter drops %u, view %s",
 				(unsigned)frame, (double)cpu_sum_us / 1000.0 / (double)(cpu_frames ? cpu_frames : 1),
 				(double)cpu_max_us / 1000.0, (double)draw_max_us / 1000.0, (unsigned)(ps.missed - last_missed),
 				(unsigned)ps.missed, (unsigned)ps.late, (unsigned)ps.longest_wait_us, (unsigned)rs->vertices,
-				(unsigned)rs->draws, (unsigned)overflow_frames, (double)(meter.dsp_load * 100.0f),
-				(unsigned)meter.active_voices, (unsigned)meter.driver_silent, (unsigned)meter.cmd_dropped,
-				(unsigned)meter.meter_dropped, cc_view_name(ui.view));
+				(unsigned)rs->indices, (unsigned)rs->draws, (unsigned)overflow_frames,
+				(double)(meter.dsp_load * 100.0f), (unsigned)meter.active_voices, (unsigned)meter.driver_silent,
+				(unsigned)meter.cmd_dropped, (unsigned)meter.meter_dropped, cc_view_name(ui.view));
+			// The breakdown, "phase avg/max" in ms over the same 10 s (text and gpu are parts of the
+			// draw phases; data is part of update).
+			cc_perf_window_t pw;
+			cc_perf_window(&pw, true);
+			char line[512];
+			size_t used = 0;
+			for (uint32_t p = 0; p < CC_PERF_PHASES && used < sizeof line; p++) {
+				const int n = snprintf(line + used, sizeof line - used, "%s%s %.2f/%.2f", p ? " " : "",
+					cc_perf_phase_name((cc_perf_phase_t)p), (double)(pw.avg_us[p] / 1000.0f),
+					(double)(pw.max_us[p] / 1000.0f));
+				if (n < 0)
+					break;
+				used += (size_t)n;
+			}
+			CC_LOGI("perf", "phases ms avg/max over %u frames: %s", (unsigned)pw.frames, line);
 			last_missed = ps.missed;
 			cpu_sum_us = cpu_max_us = draw_max_us = 0;
 			cpu_frames = 0;

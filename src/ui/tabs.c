@@ -402,11 +402,44 @@ static void draw_label(const band_t *b, float bow)
 	cc_text(&st, x, y_start, label);
 }
 
+// The bands and the silver swoosh are pure functions of their geometry, colour and the theme: cached
+// blocks (ui_cached) that re-record only while the fan moves.
+typedef struct {
+	const band_t *b;
+	float bow;
+} band_ctx_t;
+
+static void band_block(const void *ctx)
+{
+	const band_ctx_t *c = ctx;
+	draw_band(c->b, c->bow, 0.0f);
+}
+
+static void silver_block(const void *ctx)
+{
+	const float *v = ctx;
+	draw_silver(v[0], v[1]);
+}
+
 static void draw_resolved(const resolved_t *r, float time)
 {
-	draw_silver(r->silver_to, r->bow);
-	for (uint32_t i = 0; i < r->n; i++)
-		draw_band(&r->b[i], r->bow, time);
+	(void)time;
+	if (r->silver_to > 2.0f) {
+		const float sk[3] = { 1.0f, r->silver_to, r->bow };
+		ui_cached(sk, 3, silver_block, sk + 1);
+	}
+	for (uint32_t i = 0; i < r->n; i++) {
+		const band_t *b = &r->b[i];
+		if (b->alpha <= 0.0f)
+			continue;
+		const float k[9] = { 2.0f, b->x, b->w, b->alpha, b->color.r, b->color.g, b->color.b, b->color.a,
+			b->active };
+		float key[10];
+		memcpy(key, k, sizeof k);
+		key[9] = r->bow;
+		const band_ctx_t c = { b, r->bow };
+		ui_cached(key, 10, band_block, &c);
+	}
 	for (uint32_t i = 0; i < r->n; i++)
 		draw_label(&r->b[i], r->bow);
 }
@@ -418,7 +451,7 @@ void ui_tabs_draw(const cc_ui_t *ui)
 	if (ui->transition != CC_TRANS_NONE && ui->trans_t < 1.0f) {
 		resolved_t prev, out, ghosts;
 		layout_for(ui->prev_view, &prev);
-		const float e = cc_ease_in_out(ui->trans_t);
+		const float e = cc_blade_ease(ui->trans_t);
 		blend(&prev, &cur, e, &out, &ghosts);
 		draw_resolved(&out, ui->time);
 		for (uint32_t i = 0; i < ghosts.n; i++)
