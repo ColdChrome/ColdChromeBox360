@@ -13,7 +13,9 @@
 // catalogue item ("peer2:\1A2B3C4D.vob"). cc_file_open_read / read / pread / seek / size / close on
 // them go through io_net's blocking cc_peer_read_at with a 64 KB read-ahead window per open file
 // (a fixed table, no heap), so every loader works unchanged against a remote console. They block on
-// the network, so opening (and stat) is refused on Core 0 and Core 1: only the Core 2 workers may.
+// the network, so opening (and stat) is refused unless the calling thread set its "may block" flag
+// (cc_thread_set_may_block: the storage/ripper/stream workers and the peer threads do; the UI and
+// DSP threads never do).
 // Create, write, mkdir, remove, rename, directory listing and stat-as-directory all fail.
 //
 // File I/O is POSIX open/read/write (no stdio): no hidden heap buffers, no locale, and the same
@@ -61,11 +63,11 @@ void cc_vfs_set_host_root(const char *dir);
 typedef int64_t (*cc_vfs_peer_read_fn)(uint32_t slot, uint32_t item_id, uint64_t offset, void *buf, size_t n);
 typedef bool (*cc_vfs_peer_size_fn)(uint32_t slot, uint32_t item_id, uint64_t *size);
 void cc_vfs_set_peer_backend(cc_vfs_peer_read_fn read_at, cc_vfs_peer_size_fn item_size);
-// True when the calling thread may do (blocking) peer I/O: on the console only hardware threads 4/5
-// (Core 2); on the host always, unless a test simulates another thread with the override below.
+// True when the calling thread may do (blocking) peer I/O: its may-block flag is set (cc_thread.h).
+// On the host always, unless a test turns enforcement on with the hook below.
 bool cc_vfs_peer_io_allowed(void);
-// Host test hook (all threads; ignored on the console): pretend to run on hardware thread hw (-1 = off).
-void cc_vfs_peer_simulate_hw(int32_t hw);
+// Host test hook (ignored on the console): enforce the may-block flag as the console does.
+void cc_vfs_peer_enforce(bool on);
 // "peer<slot>:" path -> slot and item id ("peer2:\1A2B3C4D.vob"). False for anything else.
 bool cc_vfs_peer_parse(const char *path, uint32_t *slot, uint32_t *item_id);
 // Statistics for tests: backend reads issued since start.

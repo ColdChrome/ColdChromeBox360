@@ -69,11 +69,22 @@ cc_blade_id_t cc_view_blade(cc_view_t view)
 
 void ui_set_status(cc_ui_t *ui, const char *text)
 {
+	if (!text || !text[0])
+		return;
 	snprintf(ui->status, sizeof ui->status, "%s", text);
-	ui->status_t = 3.0f;
+	// Long enough to read: 2.4 s plus ~25 characters a second, at most 6 s.
+	const float dur = 2.4f + 0.04f * (float)strlen(ui->status);
+	ui->status_dur = dur > 6.0f ? 6.0f : dur;
+	ui->status_t = ui->status_dur;
+	ui->status_seq++;
 	// Debug level: every log line is a synchronous NtWriteFile under a lock the workers share, which
 	// on Core 0 would hold up the frame the button was pressed in.
 	CC_LOGD("ui", "%s", text);
+}
+
+void cc_blades_status(cc_ui_t *ui, const char *text)
+{
+	ui_set_status(ui, text);
 }
 
 void ui_publish(cc_ui_t *ui)
@@ -378,7 +389,12 @@ void ui_switch_view(cc_ui_t *ui, cc_view_t view, cc_transition_t how)
 	if (view == ui->view || (unsigned)view >= CC_VIEW_COUNT)
 		return;
 	ui_end_edit(ui); // the new screen won't see A's release
-	ui->prev_view = ui->view;
+	// Pressed again mid-move: retarget. While the outgoing page still fills most of the screen it
+	// stays the one leaving (the page passed through barely showed), so nothing snaps away.
+	const bool early = ui->transition != CC_TRANS_NONE && ui->trans_t < 1.0f && cc_blade_ease(ui->trans_t) < 0.5f &&
+		ui->prev_view != view;
+	if (!early)
+		ui->prev_view = ui->view;
 	ui->view = view;
 	ui->transition = how;
 	ui->trans_t = how == CC_TRANS_NONE ? 1.0f : 0.0f;
@@ -407,7 +423,9 @@ void cc_blades_init(cc_ui_t *ui)
 	cc_history_init();
 	ui->crate_focus = 0;
 	ui->peak_hold_l = ui->peak_hold_r = 0.0f;
-	ui->cursor_idle = CURSOR_FADE_AFTER; // hidden until the first edit, as in the renders
+	ui->cursor_idle = 0.0f; // the cell cursor shows from the first frame (it dims when idle)
+	ui->stretch_bpm = 0.0f;
+	ui->song_x_held = -1.0f;
 }
 
 // The step grid of ui_concepts/01 (L = lime / normal, C = cyan / accent), so the preview screenshots
@@ -608,16 +626,73 @@ static cc_view_t carousel_next(cc_view_t v, int dir)
 	return order[next];
 }
 
-bool cc_blades_input(cc_ui_t *ui, const cc_pad_state_t *pad)
+// D-pad auto-repeat by time: a press fires at once, a hold repeats after NAV_DELAY every NAV_RATE
+// seconds, whatever the frame rate (the controller layer counts polls, so at 30 fps it halved).
+#define NAV_DELAY 0.32f
+#define NAV_RATE 0.065f
+
+static uint32_t nav_repeat(cc_ui_t *ui, const cc_pad_state_t *pad)
 {
-	if (!pad)
+	static const uint32_t dirs[4] = { CC_BTN_DPAD_UP, CC_BTN_DPAD_DOWN, CC_BTN_DPAD_LEFT, CC_BTN_DPAD_RIGHT };
+	const float dt = ui->frame_dt > 0.0f ? (ui->frame_dt < 0.1f ? ui->frame_dt : 0.1f) : 0.0f;
+	uint32_t out = 0;
+	for (uint32_t i = 0; i < 4; i++) {
+		if (pad->pressed & dirs[i]) {
+			ui->nav_held[i] = 0.0f;
+			ui->nav_next[i] = NAV_DELAY;
+			out |= dirs[i];
+		} else if (pad->buttons & dirs[i]) {
+			ui->nav_held[i] += dt;
+			if (ui->nav_held[i] >= ui->nav_next[i]) {
+				out |= dirs[i];
+				ui->nav_next[i] += NAV_RATE;
+				if (ui->nav_next[i] < ui->nav_held[i])
+					ui->nav_next[i] = ui->nav_held[i] + NAV_RATE; // after a hitch: one pulse, not a burst
+			}
+		} else {
+			ui->nav_held[i] = 0.0f;
+		}
+	}
+	return out;
+}
+
+static void quit_input(cc_ui_t *ui, const cc_pad_state_t *pad, bool *quit);
+
+static void qm_close(cc_ui_t *ui)
+{
+	qm_end_edit(ui);
+	ui->qm_open = false;
+	if (cc_ui_data()->extraction.active)
+		ui->toast_hold = TOAST_LINGER;
+}
+
+bool cc_blades_input(cc_ui_t *ui, const cc_pad_state_t *in)
+{
+	if (!in)
 		return false;
+	// Every screen reads D-pad repeats from pad->repeat: replace the poll-counted ones with the timed.
+	const uint32_t dpad = CC_BTN_DPAD_UP | CC_BTN_DPAD_DOWN | CC_BTN_DPAD_LEFT | CC_BTN_DPAD_RIGHT;
+	cc_pad_state_t padv = *in;
+	padv.repeat = (in->repeat & ~dpad) | nav_repeat(ui, in);
+	const cc_pad_state_t *pad = &padv;
+
+	// Save & Exit: leave once the Quick Save started from the exit dialog has finished.
+	if (ui->quit_after_save) {
+		ui_io_poll(ui);
+		if (!ui_io_busy())
+			return true;
+		return false;
+	}
 	const bool back = cc_pad_held(pad, CC_BTN_BACK), start = cc_pad_held(pad, CC_BTN_START);
-	// Back + Start together exits. While either is part of the chord, its release opens nothing.
+	// Back + Start together asks to exit (the song isn't saved automatically). While either is part of
+	// the chord, its release opens nothing.
 	if (back && start) {
 		ui->chord_back = ui->chord_start = true;
-		if (pad->pressed & (CC_BTN_BACK | CC_BTN_START))
-			return true;
+		if ((pad->pressed & (CC_BTN_BACK | CC_BTN_START)) && !ui->quit_open) {
+			ui_end_edit(ui);
+			ui->quit_open = true;
+			return false;
+		}
 	}
 	// Back held + right-stick click toggles the perf HUD (perf_hud.h). Like Back + Start, Back's
 	// release then opens nothing, and the click doesn't toggle play.
@@ -642,7 +717,13 @@ bool cc_blades_input(cc_ui_t *ui, const cc_pad_state_t *pad)
 	if (!start)
 		ui->chord_start = false;
 
-	// Modal dialogs take the pad before everything (they handle B / A themselves).
+	// The exit dialog takes the pad before everything.
+	if (ui->quit_open) {
+		bool quit = false;
+		quit_input(ui, pad, &quit);
+		return quit;
+	}
+	// Modal dialogs take the pad before everything else (they handle B / A themselves).
 	if (ui->ip_open) {
 		ip_input(ui, pad);
 		return false;
@@ -665,9 +746,12 @@ bool cc_blades_input(cc_ui_t *ui, const cc_pad_state_t *pad)
 	}
 	if (ui->qm_open) {
 		if (back_tap || cc_pad_pressed(pad, CC_BTN_B)) {
-			ui->qm_open = false;
-			if (cc_ui_data()->extraction.active)
-				ui->toast_hold = TOAST_LINGER;
+			qm_close(ui);
+		} else if (cc_pad_pressed(pad, CC_BTN_RB) || cc_pad_pressed(pad, CC_BTN_LB)) {
+			// The guide's legend: LB / RB switch blades (the menu closes over the new blade).
+			const bool rb = cc_pad_pressed(pad, CC_BTN_RB);
+			qm_close(ui);
+			ui_switch_view(ui, carousel_next(ui->view, rb ? +1 : -1), rb ? CC_TRANS_SLIDE : CC_TRANS_SWEEP);
 		} else {
 			qm_input(ui, pad);
 		}
@@ -703,26 +787,97 @@ bool cc_blades_input(cc_ui_t *ui, const cc_pad_state_t *pad)
 			ui_switch_view(ui, CC_VIEW_COMMUNITY, CC_TRANS_SWEEP);
 	}
 
-	// Transport.
-	if (cc_pad_pressed(pad, CC_BTN_RS))
+	// Transport. On the Song Player the right stick previews the Chop Lab's slice once one is loaded
+	// (its legend: "Preview Chop"); everywhere else it plays / pauses.
+	if (cc_pad_pressed(pad, CC_BTN_RS) && !song_rs_preview(ui) && !crate_rs_preview(ui))
 		ui_play_toggle(ui);
 	if (cc_pad_pressed(pad, CC_BTN_B)) {
-		if (ui->view == CC_VIEW_SONG_PLAYER && ui->movie_mode)
+		const bool song = ui->view == CC_VIEW_SONG_PLAYER;
+		if (song && ui->movie_mode) {
 			ui->movie_mode = false; // leave the movie sampler for the Chop Lab
-		else if (ui->playing)
+			ui_set_status(ui, "Movie Sampler closed");
+		} else if (song && cc_ui_peers()->remote_playing()) {
+			cc_ui_peers()->stop_remote(); // a peer stream or a local file playing in the Song Player
+			ui_set_status(ui, "Playback stopped");
+		} else if (ui->playing) {
 			ui_stop(ui);
-		else if (ui->view == CC_VIEW_SYNTH_RACK)
+		} else if (ui->view == CC_VIEW_SYNTH_RACK) {
 			ui_switch_view(ui, CC_VIEW_DRUM_SYNTHS, CC_TRANS_SWEEP);
-		else if (ui->view == CC_VIEW_COMMUNITY_HUB)
+		} else if (ui->view == CC_VIEW_COMMUNITY_HUB) {
 			ui_switch_view(ui, CC_VIEW_COMMUNITY, CC_TRANS_SWEEP);
-		else if (ui->view != CC_VIEW_SEQUENCER)
+		} else if (ui->view != CC_VIEW_SEQUENCER) {
 			ui_switch_view(ui, CC_VIEW_SEQUENCER, CC_TRANS_SWEEP);
+		}
 	}
 
 	shell_live(ui, pad);
 	scr_input(ui, pad);
 	shell_sticks(ui, pad);
 	return false;
+}
+
+// --- Exit dialog -----------------------------------------------------------------------------------------
+
+static cc_song_t g_quit_song;
+static char g_quit_path[96];
+static bool g_quit_ok;
+
+static void quit_save_job(void)
+{
+	g_quit_path[0] = 0;
+	g_quit_ok = cc_ui_quick_save(&g_quit_song, g_quit_path, sizeof g_quit_path);
+}
+
+static void quit_save_done(cc_ui_t *ui)
+{
+	char msg[160];
+	snprintf(msg, sizeof msg, g_quit_ok ? "Saved %s" : "Save failed (%s) - exiting anyway", g_quit_path);
+	ui_set_status(ui, msg);
+}
+
+static void quit_input(cc_ui_t *ui, const cc_pad_state_t *pad, bool *quit)
+{
+	if (cc_pad_pressed(pad, CC_BTN_B) || cc_pad_pressed(pad, CC_BTN_START) || cc_pad_pressed(pad, CC_BTN_BACK)) {
+		if (!cc_pad_held(pad, CC_BTN_BACK) || !cc_pad_held(pad, CC_BTN_START)) {
+			ui->quit_open = false;
+			ui_set_status(ui, "Exit cancelled");
+			return;
+		}
+	}
+	if (cc_pad_pressed(pad, CC_BTN_A)) {
+		*quit = true;
+		return;
+	}
+	if (cc_pad_pressed(pad, CC_BTN_X)) {
+		if (ui_io_busy()) {
+			ui_set_status(ui, "Busy - a save or load is still running");
+			return;
+		}
+		g_quit_song = ui->song;
+		ui_set_status(ui, "Saving before exit...");
+		ui->quit_after_save = true;
+		ui_io_start(ui, quit_save_job, quit_save_done);
+	}
+}
+
+static void quit_draw(const cc_ui_t *ui)
+{
+	const float x = 420, y = 245, w = 440, h = 200;
+	ui_modal_frame(x, y, w, h, "EXIT COLDCHROMEBOX 360?");
+	char line[96];
+	snprintf(line, sizeof line, "Unsaved changes to %s", ui->song.name[0] ? ui->song.name : "this song");
+	cc_r_push_clip(x + 16, y + 46, w - 32, 90);
+	ui_label(CC_FONT_M16, x + 24, y + 56, line);
+	ui_label(CC_FONT_M16, x + 24, y + 78, "will be lost.");
+	ui_label(CC_FONT_R14, x + 24, y + 106, "Save & Exit writes them to game:\\Projects\\ first.");
+	cc_r_pop_clip();
+	w_divider(x + 16, y + h - 52, w - 32);
+	static const ui_legend_t k_leg[] = {
+		{ GLYPH_A, "Exit", 0, 0 }, { GLYPH_X, "Save & Exit", 0, 0 }, { GLYPH_B, "Cancel", 0, 0 },
+	};
+	w_legend_size(9.0f);
+	ui_legend_run(k_leg, 3, x + 24, y + h - 24, 18, CC_FONT_R14, ui_ink(), ui_ink_shadow());
+	w_legend_size(0);
 }
 
 // --- Update ----------------------------------------------------------------------------------------------
@@ -744,6 +899,7 @@ void cc_blades_update(cc_ui_t *ui, float dt, const cc_audio_meter_t *meter)
 	ui_peers_tick();
 	cc_perf_add(CC_PERF_DATA, cc_perf_now() - data_t0);
 	ui_modals_update(ui, dt);
+	ui_events_update(ui);
 	scr_update(ui, dt);
 
 	// Transitions and overlays.
@@ -762,7 +918,9 @@ void cc_blades_update(cc_ui_t *ui, float dt, const cc_audio_meter_t *meter)
 	const bool extracting = cc_ui_data()->extraction.active;
 	if (ui->toast_hold > 0.0f)
 		ui->toast_hold -= dt;
-	const bool toast = extracting && (ui->qm_open || ui->vault_open || ui->toast_hold > 0.0f);
+	// The extraction toast stays docked for as long as a rip runs (inside the Quick Menu its card
+	// takes its place).
+	const bool toast = extracting && !ui->qm_open;
 	ui->toast_t = approach_lin(ui->toast_t, toast ? 1.0f : 0.0f, dt / CC_TOAST_SECONDS);
 	if (ui->status_t > 0.0f)
 		ui->status_t -= dt;
@@ -892,6 +1050,10 @@ static void draw_overlays(const cc_ui_t *ui)
 		toast_draw(ui);
 	cc_r_reset_layer();
 	ui_modals_draw(ui);
+	if (ui->quit_open)
+		quit_draw(ui);
+	if (ui->status_t > 0.0f && ui->status[0])
+		status_draw(ui);
 	cc_perf_hud_draw();
 	phase_mark(CC_PERF_OVERLAY);
 }

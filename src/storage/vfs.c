@@ -360,7 +360,7 @@ void cc_fatx_name(const char *in, char *out, size_t out_size, size_t max_len)
 static cc_vfs_peer_read_fn g_peer_read = cc_peer_read_at;
 static cc_vfs_peer_size_fn g_peer_size = cc_peer_item_size;
 static uint32_t g_peer_reads;
-static int32_t g_sim_hw = -1; // host tests only (no TLS: emulated TLS would allocate on the console)
+static bool g_host_enforce; // host tests only: honour the may-block flag as the console does
 
 typedef struct {
 	uint32_t in_use; // claimed with a CAS: any worker thread may open
@@ -379,19 +379,20 @@ void cc_vfs_set_peer_backend(cc_vfs_peer_read_fn read_at, cc_vfs_peer_size_fn it
 	g_peer_size = item_size ? item_size : cc_peer_item_size;
 }
 
-void cc_vfs_peer_simulate_hw(int32_t hw)
+void cc_vfs_peer_enforce(bool on)
 {
-	g_sim_hw = hw;
+	__atomic_store_n(&g_host_enforce, on, __ATOMIC_RELAXED);
 }
 
 bool cc_vfs_peer_io_allowed(void)
 {
+	// The UI and DSP threads must never block on the network; worker and network threads mark
+	// themselves (cc_thread_set_may_block), wherever they are placed. A pthread key, not a hardware
+	// thread number: TLS slots need no heap, and placement can change without touching this.
 #if CC_TARGET_XBOX360
-	// Core 0 (hw 0/1: UI) and Core 1 (hw 2/3: audio) must never block on the network.
-	return cc_thread_current_hw() >= CC_HW_THREAD_WORKER;
+	return cc_thread_may_block();
 #else
-	const int32_t sim = __atomic_load_n(&g_sim_hw, __ATOMIC_RELAXED);
-	return sim < 0 || (uint32_t)sim >= CC_HW_THREAD_WORKER;
+	return !__atomic_load_n(&g_host_enforce, __ATOMIC_RELAXED) || cc_thread_may_block();
 #endif
 }
 

@@ -451,9 +451,16 @@ static void w_step_draw(float x, float y, float w, float h, ui_step_t kind, floa
 static void w_step_flash_under(float x, float y, float w, float h, ui_step_t kind, float flash);
 static void w_step_flash_over(float x, float y, float w, float h, float flash);
 
+static bool g_flash_glow = true;
+
+void w_step_flash_glow(bool on)
+{
+	g_flash_glow = on;
+}
+
 void w_step(float x, float y, float w, float h, ui_step_t kind, float glow, float flash)
 {
-	if (flash > 0.0f)
+	if (flash > 0.0f && g_flash_glow)
 		w_step_flash_under(x, y, w, h, kind, flash);
 	const cc_theme_t *t = cc_theme();
 	look_key_t k = { .n = 0 };

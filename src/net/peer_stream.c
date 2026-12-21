@@ -236,7 +236,7 @@ static bool addr_parse(const char *text, uint32_t *ip, uint16_t *port)
 
 // --- Beacon ---------------------------------------------------------------------------------------
 // Byte layout (all big-endian):
-//   0  u32 magic "CCBX"      4  u8 version   5  u8 reserved   6  u16 http_port
+//   0  u32 magic "CCBX"      4  u8 version   5  u8 flags (bit 0: sharing on)   6  u16 http_port
 //   8  u32 ip               12  u32 instance 16  u32 library_generation
 //  20  u16 counts[4]        28  char handle[16] (zero padded, always terminated)   44..63 zero
 void cc_peer_beacon_encode(const cc_peer_beacon_t *b, uint8_t out[CC_PEER_BEACON_BYTES])
@@ -244,6 +244,7 @@ void cc_peer_beacon_encode(const cc_peer_beacon_t *b, uint8_t out[CC_PEER_BEACON
 	memset(out, 0, CC_PEER_BEACON_BYTES);
 	cc_wr_be32(out + 0, CC_PEER_MAGIC);
 	out[4] = (uint8_t)CC_PEER_VERSION;
+	out[5] = b->sharing ? 1u : 0u;
 	cc_wr_be16(out + 6, b->http_port);
 	cc_wr_be32(out + 8, b->ip);
 	cc_wr_be32(out + 12, b->instance);
@@ -261,6 +262,7 @@ bool cc_peer_beacon_decode(const uint8_t *in, size_t len, cc_peer_beacon_t *b)
 	if (cc_rd_be32(in) != CC_PEER_MAGIC || in[4] != CC_PEER_VERSION)
 		return false;
 	memset(b, 0, sizeof *b);
+	b->sharing = (in[5] & 1u) != 0;
 	b->http_port = cc_rd_be16(in + 6);
 	b->ip = cc_rd_be32(in + 8);
 	b->instance = cc_rd_be32(in + 12);
@@ -1320,6 +1322,7 @@ typedef struct {
 	uint32_t remote_gen;    // advertised
 	uint32_t fetched_gen;
 	bool fetched, want_fetch, have_info;
+	bool sharing;           // its "Share My Library" master switch, as its beacon / hello said
 	uint16_t counts[CC_SHARE_COUNT];
 	char handle[CC_PEER_HANDLE_MAX];
 	uint8_t active;         // visible buffer of g_peer_lib[slot]
@@ -1405,8 +1408,13 @@ static void unlock(void)
 	pthread_mutex_unlock(&g_lock);
 }
 
-static void wake(int fd, uint16_t port)
+// The wake sockets are opened by cc_peer_init or, when the network was down then, later by peernet
+// while Core 0 may already be calling wake(): the fd is published before its port (release), and
+// wake() reads the port first (acquire).
+static void wake(int *fdp, uint16_t *portp)
 {
+	const uint16_t port = __atomic_load_n(portp, __ATOMIC_ACQUIRE);
+	const int fd = __atomic_load_n(fdp, __ATOMIC_RELAXED);
 	if (fd < 0 || !port)
 		return;
 	struct sockaddr_in a;
@@ -1416,11 +1424,11 @@ static void wake(int fd, uint16_t port)
 }
 static void wake_net(void)
 {
-	wake(g.wake_net, g.wake_net_port);
+	wake(&g.wake_net, &g.wake_net_port);
 }
 static void wake_fetch(void)
 {
-	wake(g.wake_fetch, g.wake_fetch_port);
+	wake(&g.wake_fetch, &g.wake_fetch_port);
 }
 static void drain_wake(int fd)
 {
@@ -2095,6 +2103,7 @@ static bool hello_apply(peer_t *pe, const char *json, size_t len)
 	char key[16];
 	char handle[CC_PEER_HANDLE_MAX] = "";
 	uint32_t gen = 0, instance = 0;
+	bool sharing = false;
 	uint16_t counts[CC_SHARE_COUNT] = { 0 };
 	while (jr_member(&j, &first, key, sizeof key)) {
 		if (!strcmp(key, "app")) {
@@ -2107,6 +2116,8 @@ static bool hello_apply(peer_t *pe, const char *json, size_t len)
 			gen = (uint32_t)jr_u64(&j);
 		} else if (!strcmp(key, "instance")) {
 			instance = (uint32_t)jr_u64(&j);
+		} else if (!strcmp(key, "share")) {
+			sharing = jr_bool(&j);
 		} else if (!strcmp(key, "counts")) {
 			jr_expect(&j, '[');
 			int n = 0;
@@ -2128,6 +2139,7 @@ static bool hello_apply(peer_t *pe, const char *json, size_t len)
 	str_copy(pe->handle, sizeof pe->handle, handle);
 	pe->instance = instance;
 	pe->remote_gen = gen;
+	pe->sharing = sharing;
 	memcpy(pe->counts, counts, sizeof counts);
 	pe->have_info = true;
 	return true;
@@ -2387,6 +2399,7 @@ static void beacon_send(void)
 	memcpy(b.counts, g.local_counts, sizeof b.counts);
 	str_copy(b.handle, sizeof b.handle, g.my_handle);
 	b.instance = g.instance;
+	b.sharing = g.share; // advertised even when off, so peers list us and can say "not sharing"
 	unlock();
 	uint8_t pkt[CC_PEER_BEACON_BYTES];
 	cc_peer_beacon_encode(&b, pkt);
@@ -2433,6 +2446,7 @@ static void beacon_receive(void)
 		if (pe) {
 			str_copy(pe->handle, sizeof pe->handle, b.handle);
 			pe->instance = b.instance;
+			pe->sharing = b.sharing;
 			pe->remote_gen = b.library_generation;
 			memcpy(pe->counts, b.counts, sizeof pe->counts);
 			pe->last_seen = now_ms();
@@ -2462,12 +2476,112 @@ static void expire_peers(void)
 	unlock();
 }
 
+// --- network bring-up (cc_peer_init, then peernet until it succeeds) ------------------------------
+
+static uint32_t g_retry_ms = CC_PEER_RETRY_MS;
+static int g_listen_errno;
+static bool g_sim_offline; // cc_peer_simulate_offline
+
+void cc_peer_simulate_offline(bool offline)
+{
+	__atomic_store_n(&g_sim_offline, offline, __ATOMIC_RELEASE);
+}
+
+static void wake_open(int *fdp, uint16_t *portp)
+{
+	if (__atomic_load_n(fdp, __ATOMIC_RELAXED) >= 0)
+		return;
+	const int fd = udp_open(0, false);
+	if (fd < 0)
+		return;
+	const uint16_t port = sock_port(fd);
+	__atomic_store_n(fdp, fd, __ATOMIC_RELAXED);
+	__atomic_store_n(portp, port, __ATOMIC_RELEASE);
+}
+
+static void beacon_open(void)
+{
+	if (!g.beacon || g_beacon_fd >= 0)
+		return;
+	static bool warned; // once per failure streak: peernet retries every retry_ms
+	g_beacon_fd = udp_open(g.port, true);
+	if (g_beacon_fd < 0 && !warned)
+		CC_LOGW(TAG, "beacon UDP %u unavailable; manual IPs only (retrying)", (unsigned)g.port);
+	warned = g_beacon_fd < 0;
+}
+
+// Opens whatever is missing: the wake sockets, the HTTP server and the beacon. True once the server
+// listens (the service is reachable). Called by cc_peer_init, then by peernet only.
+static bool net_bring_up(void)
+{
+	wake_open(&g.wake_net, &g.wake_net_port);
+	wake_open(&g.wake_fetch, &g.wake_fetch_port);
+	if (g_listen < 0 && !__atomic_load_n(&g_sim_offline, __ATOMIC_ACQUIRE)) {
+		// The HTTP server. 0.0.0.0 also takes loopback connections (xsdk can't bind 127.0.0.1).
+		int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+		if (fd >= 0) {
+			const int one = 1;
+			(void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+			struct sockaddr_in a;
+			addr_make(&a, g.bind_ip, g.port);
+			if (bind(fd, (const struct sockaddr *)&a, sizeof a) != 0 || listen(fd, 8) != 0 || !sock_nonblock(fd)) {
+				g_listen_errno = errno;
+				sock_close(&fd);
+			}
+		} else {
+			g_listen_errno = errno;
+		}
+		g_listen = fd;
+	}
+	if (g_listen >= 0)
+		beacon_open();
+	const bool up = g_listen >= 0 && g.wake_net >= 0 && g.wake_fetch >= 0;
+	lock();
+	const bool was_up = g.net_up;
+	g.net_up = up;
+	unlock();
+	if (up && !was_up) {
+		refresh_identity();
+		char ipt[16];
+		lock();
+		cc_peer_ip_format(g.my_ip, ipt, sizeof ipt);
+		unlock();
+		CC_LOGI(TAG, "LAN sharing up: %s as %s, port %u%s, sharing %s", ipt, g.my_handle, (unsigned)g.port,
+			g_beacon_fd >= 0 ? ", beacon on" : "", g.share ? "ON" : "OFF (beacon still advertises)");
+	} else if (!up && g_listen < 0) {
+		CC_LOGD(TAG, "TCP %u not listening yet (errno %d)", (unsigned)g.port, g_listen_errno);
+	}
+	return up;
+}
+
+static void net_close_all(void)
+{
+	sock_close(&g_listen);
+	sock_close(&g_beacon_fd);
+	__atomic_store_n(&g.wake_net_port, 0, __ATOMIC_RELEASE);
+	__atomic_store_n(&g.wake_fetch_port, 0, __ATOMIC_RELEASE);
+	sock_close(&g.wake_net);
+	sock_close(&g.wake_fetch);
+	lock();
+	g.net_up = false;
+	unlock();
+}
+
 static uint32_t peernet_main(void *ctx)
 {
 	(void)ctx;
-	uint32_t last_beacon = now_ms() - CC_PEER_BEACON_MS, last_identity = now_ms();
+	cc_thread_set_may_block(true);
+	uint32_t last_beacon = now_ms() - CC_PEER_BEACON_MS, last_identity = now_ms(), last_try = now_ms();
+	uint32_t beacon_ip = 0;
 	while (!g_stop) {
 		const uint32_t now = now_ms();
+		// Not up yet (or the beacon socket missing): try again every retry_ms.
+		if ((g_listen < 0 || g.wake_net < 0 || g.wake_fetch < 0 || (g.beacon && g_beacon_fd < 0)) &&
+			now - last_try >= g_retry_ms) {
+			last_try = now;
+			if (net_bring_up())
+				last_beacon = now - CC_PEER_BEACON_MS; // announce at once
+		}
 		lock();
 		s_share = g.share;
 		memcpy(s_cats, g_cats, sizeof s_cats);
@@ -2479,6 +2593,19 @@ static uint32_t peernet_main(void *ctx)
 		if (now - last_identity >= 5000) {
 			last_identity = now;
 			refresh_identity();
+			// A new address (DHCP finished, cable moved): reopen the beacon socket so broadcasts
+			// leave from it, and announce at once.
+			lock();
+			const uint32_t ip = g.my_ip;
+			unlock();
+			if (ip != beacon_ip) {
+				if (beacon_ip && g_beacon_fd >= 0) {
+					sock_close(&g_beacon_fd);
+					beacon_open();
+				}
+				beacon_ip = ip;
+				last_beacon = now - CC_PEER_BEACON_MS;
+			}
 		}
 		if (g_beacon_fd >= 0 && now - last_beacon >= CC_PEER_BEACON_MS) {
 			last_beacon = now;
@@ -2505,7 +2632,7 @@ static uint32_t peernet_main(void *ctx)
 		lock();
 		g.serving = open_conns;
 		unlock();
-		if (open_conns < CC_PEER_MAX_CONN) { // full: new connections wait in the backlog
+		if (g_listen >= 0 && open_conns < CC_PEER_MAX_CONN) { // full: new connections wait in the backlog
 			pf[n] = (struct pollfd){ g_listen, POLLIN, 0 };
 			map[n++] = -1;
 		}
@@ -2513,8 +2640,10 @@ static uint32_t peernet_main(void *ctx)
 			pf[n] = (struct pollfd){ g_beacon_fd, POLLIN, 0 };
 			map[n++] = -2;
 		}
-		pf[n] = (struct pollfd){ g.wake_net, POLLIN, 0 };
-		map[n++] = -3;
+		if (g.wake_net >= 0) {
+			pf[n] = (struct pollfd){ g.wake_net, POLLIN, 0 };
+			map[n++] = -3;
+		}
 		if (g_ctl.state != CTL_IDLE && g_ctl.fd >= 0) {
 			pf[n] = (struct pollfd){ g_ctl.fd,
 				(short)(g_ctl.state == CTL_RECEIVING ? POLLIN : POLLOUT), 0 };
@@ -2525,6 +2654,10 @@ static uint32_t peernet_main(void *ctx)
 				pf[n] = (struct pollfd){ g_srv[i].fd, (short)(g_srv[i].responding ? POLLOUT : POLLIN), 0 };
 				map[n++] = i;
 			}
+		if (n == 0) { // nothing open yet: the network is down
+			cc_thread_sleep_ms(POLL_IDLE_MS);
+			continue;
+		}
 		const int r = poll(pf, n, POLL_IDLE_MS);
 		if (r <= 0)
 			continue;
@@ -2735,6 +2868,7 @@ static bool fetch_save(void)
 static uint32_t peerfetch_main(void *ctx)
 {
 	(void)ctx;
+	cc_thread_set_may_block(true);
 	uint32_t rr = 0;
 	while (!g_stop) {
 		bool did = false;
@@ -2755,9 +2889,14 @@ static uint32_t peerfetch_main(void *ctx)
 		if (!g_stop && fetch_save())
 			did = true;
 		if (!did) {
-			struct pollfd p = { g.wake_fetch, POLLIN, 0 };
-			if (poll(&p, 1, POLL_IDLE_MS) > 0)
-				drain_wake(g.wake_fetch);
+			const int wfd = __atomic_load_n(&g.wake_fetch, __ATOMIC_ACQUIRE);
+			if (wfd < 0) {
+				cc_thread_sleep_ms(POLL_IDLE_MS); // network not up yet
+			} else {
+				struct pollfd p = { wfd, POLLIN, 0 };
+				if (poll(&p, 1, POLL_IDLE_MS) > 0)
+					drain_wake(wfd);
+			}
 		}
 	}
 	return 0;
@@ -2769,13 +2908,22 @@ static uint32_t peerfetch_main(void *ctx)
 
 bool cc_peer_init(const cc_peer_config_t *cfg)
 {
-	if (g.running)
-		return true;
+	if (g.running) {
+		lock();
+		const bool up = g.net_up;
+		unlock();
+		if (up)
+			return true;
+		// Still retrying from an earlier call: start over with this configuration (safe to call
+		// again at any time, e.g. from a "Retry network" action).
+		cc_peer_shutdown();
+	}
 	__atomic_store_n(&g_stop_flag, false, __ATOMIC_RELEASE);
 	lock();
 	g.port = cfg && cfg->port ? cfg->port : (uint16_t)CC_PEER_PORT;
 	g.bind_ip = cfg ? cfg->bind_ip : 0;
 	g.beacon = cfg ? cfg->beacon : true;
+	g_retry_ms = cfg && cfg->retry_ms ? cfg->retry_ms : (uint32_t)CC_PEER_RETRY_MS;
 	str_copy(g.settings_path, sizeof g.settings_path,
 		cfg && cfg->settings_path ? cfg->settings_path : "hdd:\\ColdChromeBox360\\peers.cfg");
 	str_copy(g.save_root, sizeof g.save_root, cfg && cfg->save_root ? cfg->save_root : "hdd:\\ColdChromeBox360\\Peers");
@@ -2814,54 +2962,34 @@ bool cc_peer_init(const cc_peer_config_t *cfg)
 	g_json_valid = false;
 	g_json_users = 0;
 
-	// The HTTP server. 0.0.0.0 also takes loopback connections (xsdk can't bind 127.0.0.1).
-	g_listen = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-	if (g_listen >= 0) {
-		const int one = 1;
-		(void)setsockopt(g_listen, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-		struct sockaddr_in a;
-		addr_make(&a, g.bind_ip, g.port);
-		if (bind(g_listen, (const struct sockaddr *)&a, sizeof a) != 0 || listen(g_listen, 8) != 0 ||
-			!sock_nonblock(g_listen)) {
-			CC_LOGE(TAG, "can't listen on TCP %u (errno %d): NETWORK OFFLINE", (unsigned)g.port, errno);
-			sock_close(&g_listen);
-		}
-	}
-	if (g_listen < 0)
-		return false;
-	g.wake_net = udp_open(0, false);
-	g.wake_fetch = udp_open(0, false);
-	g.wake_net_port = g.wake_net >= 0 ? sock_port(g.wake_net) : 0;
-	g.wake_fetch_port = g.wake_fetch >= 0 ? sock_port(g.wake_fetch) : 0;
-	if (g.wake_net < 0 || g.wake_fetch < 0) {
-		CC_LOGE(TAG, "no UDP sockets: NETWORK OFFLINE");
-		sock_close(&g.wake_net);
-		sock_close(&g.wake_fetch);
-		sock_close(&g_listen);
+	g.wake_net = g.wake_fetch = -1;
+	g.wake_net_port = g.wake_fetch_port = 0;
+	g_listen = g_beacon_fd = -1;
+	g.net_up = false;
+	g_listen_errno = 0;
+
+	// First try now; if the network isn't up yet (no cable, DHCP pending, XNet still starting),
+	// peernet keeps trying every retry_ms and the console shows up on the LAN once it is.
+	const bool up = net_bring_up();
+	if (!up && g_listen_errno == EADDRINUSE) {
+		// Another instance holds the port: retrying won't help, and a test picks another port.
+		CC_LOGE(TAG, "TCP %u is in use: NETWORK OFFLINE", (unsigned)g.port);
+		net_close_all();
 		return false;
 	}
-	if (g.beacon) {
-		g_beacon_fd = udp_open(g.port, true);
-		if (g_beacon_fd < 0)
-			CC_LOGW(TAG, "beacon UDP %u unavailable; manual IPs only", (unsigned)g.port);
-	}
-	refresh_identity();
 	lock();
-	g.net_up = true;
 	g.running = true;
 	unlock();
-	if (!cc_thread_start(&g.th_net, "peernet", peernet_main, NULL, CC_HW_THREAD_WORKER, CC_PRIORITY_WORKER,
+	if (!cc_thread_start(&g.th_net, "peernet", peernet_main, NULL, CC_HW_THREAD_NET, CC_PRIORITY_WORKER,
 			THREAD_STACK) ||
-		!cc_thread_start(&g.th_fetch, "peerfetch", peerfetch_main, NULL, CC_HW_THREAD_WORKER,
+		!cc_thread_start(&g.th_fetch, "peerfetch", peerfetch_main, NULL, CC_HW_THREAD_STREAM,
 			CC_PRIORITY_WORKER, THREAD_STACK)) {
 		cc_peer_shutdown();
 		return false;
 	}
-	char ipt[16];
-	cc_peer_ip_format(g.my_ip, ipt, sizeof ipt);
-	CC_LOGI(TAG, "LAN sharing up: %s as %s, port %u%s", ipt, g.my_handle, (unsigned)g.port,
-		g_beacon_fd >= 0 ? ", beacon on" : "");
-	return true;
+	if (!up)
+		CC_LOGW(TAG, "network not up yet: NETWORK OFFLINE, retrying every %u ms", (unsigned)g_retry_ms);
+	return up;
 }
 
 void cc_peer_shutdown(void)
@@ -2896,10 +3024,7 @@ void cc_peer_shutdown(void)
 	unlock();
 	if (dirty)
 		settings_save();
-	sock_close(&g_listen);
-	sock_close(&g_beacon_fd);
-	sock_close(&g.wake_net);
-	sock_close(&g.wake_fetch);
+	net_close_all();
 	lock();
 	g.running = false;
 	g.net_up = false;
@@ -2985,7 +3110,15 @@ void cc_peer_view(cc_peer_view_t *out)
 	memset(out, 0, sizeof *out);
 	const uint32_t now = now_ms();
 	lock();
+#if CC_TARGET_XBOX360
+	// Listening is not enough on the console: without an address (no cable, DHCP pending) nobody
+	// can reach us. Peernet keeps retrying and the flag turns on by itself.
+	out->online = g.net_up && g.my_ip != 0;
+#else
 	out->online = g.net_up;
+#endif
+	out->sharing = g.share;
+	out->retrying = g.running && !out->online;
 	out->my_ip = g.my_ip;
 	str_copy(out->my_handle, sizeof out->my_handle, g.my_handle);
 	for (uint32_t i = 0; i < CC_PEER_MAX; i++) {
@@ -2998,6 +3131,7 @@ void cc_peer_view(cc_peer_view_t *out)
 		o->port = pe->port;
 		o->state = pe->state;
 		o->manual = pe->manual;
+		o->sharing = pe->sharing;
 		o->last_seen_ms = pe->last_seen ? now - pe->last_seen : 0xFFFFFFFFu;
 		memcpy(o->counts, pe->counts, sizeof o->counts);
 		o->library_generation = pe->fetched ? pe->fetched_gen : 0;

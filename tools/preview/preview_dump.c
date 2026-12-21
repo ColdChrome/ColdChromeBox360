@@ -215,7 +215,27 @@ static const shot_t k_shots[] = {
 	{ "18_vault_peers_offline", CC_VIEW_SEQUENCER, 12 },
 	{ "19_arranger_device_picker", CC_VIEW_ARRANGER, 13 },
 	{ "20_song_movie_sampler", CC_VIEW_SONG_PLAYER, 14 },
+	// Pass 2: the status toast, song settings, the exit question, and a fresh console (overlay >= 20:
+	// no demo state, nothing scanned, no disc, no lab sample) with its empty states.
+	{ "21_status_toast", CC_VIEW_SEQUENCER, 15 },
+	{ "22_status_toast_warning", CC_VIEW_SONG_PLAYER, 16 },
+	{ "23_quick_menu_song_settings", CC_VIEW_SEQUENCER, 17 },
+	{ "24_exit_dialog", CC_VIEW_SEQUENCER, 18 },
+	{ "25_fresh_crate_digger", CC_VIEW_CRATE_DIGGER, 20 },
+	{ "26_fresh_song_player", CC_VIEW_SONG_PLAYER, 21 },
+	{ "27_fresh_community", CC_VIEW_COMMUNITY, 22 },
+	{ "28_fresh_community_hub_lan", CC_VIEW_COMMUNITY_HUB, 23 },
+	{ "29_fresh_sequencer", CC_VIEW_SEQUENCER, 24 },
+	{ "30_fresh_arranger_mutes", CC_VIEW_ARRANGER, 25 },
 };
+
+// A fresh console's screen data: the placeholders with every list empty (what storage reports with
+// nothing scanned, no disc in the tray and no rip).
+static cc_ui_data_t g_empty;
+static const cc_ui_data_t *empty_provider(void)
+{
+	return &g_empty;
+}
 
 int main(int argc, char **argv)
 {
@@ -234,7 +254,19 @@ int main(int argc, char **argv)
 				continue;
 			cc_theme_init(theme ? CC_THEME_DARK : CC_THEME_LIGHT);
 			cc_blades_init(&ui);
-			cc_blades_demo_state(&ui);
+			const bool fresh = s->overlay >= 20;
+			if (fresh) {
+				cc_ui_data_bind(NULL);
+				g_empty = *cc_ui_data();
+				g_empty.game_count = g_empty.file_count = g_empty.cd_track_count = 0;
+				g_empty.rip.progress = 0.0f;
+				g_empty.rip.active = false;
+				g_empty.vault_count = g_empty.vault_total = 0;
+				cc_ui_data_bind(empty_provider);
+			} else {
+				cc_ui_data_bind(NULL);
+				cc_blades_demo_state(&ui);
+			}
 			cc_blades_show(&ui, s->view);
 			g_fake_online = s->overlay != 12;
 			cc_ui_peers_bind(&k_fake);
@@ -326,11 +358,42 @@ int main(int argc, char **argv)
 				ui.transition = CC_TRANS_SWEEP;
 				ui.trans_t = CC_BLADE_T_HALF;
 				break;
+			case 15:
+				cc_blades_status(&ui, "Saved game:\\Projects\\COLD_CHROME_01.x360g");
+				ui.status_t = ui.status_dur * 0.5f;
+				break;
+			case 16:
+				cc_blades_status(&ui, "Nothing to rip: no disc in the tray (Audio CDs need raw drive access, not in this build)");
+				ui.status_t = ui.status_dur * 0.5f;
+				break;
+			case 17:
+				ui.qm_open = true;
+				ui.qm_t = 1.0f;
+				ui.qm_sel = CC_QM_TEMPO;
+				ui.qm_scroll = CC_QM_TEMPO - 1;
+				break;
+			case 18:
+				ui.quit_open = true;
+				break;
+			case 21:
+				g_fake_online = false;
+				break;
+			case 24:
+				ui.cursor_idle = 0.0f;
+				break;
+			case 25:
+				ui.arr_focus = 3; // TEMPO / MUTES row
+				ui.arr_track = 1;
+				ui.song.chain[0].mute_mask = 0x12;
+				break;
 			default:
-				cc_ui_data_extraction_reset(true, 0.68f);
+				if (!fresh)
+					cc_ui_data_extraction_reset(true, 0.68f);
 				break;
 			}
-			if (s->overlay != 1 && s->overlay != 2 && s->overlay != 7 && s->overlay != 10 && s->overlay != 12)
+			if (fresh)
+				cc_ui_data_extraction_reset(false, 0.0f);
+			else if (s->overlay != 1 && s->overlay != 2 && s->overlay != 7 && s->overlay != 10 && s->overlay != 12)
 				cc_ui_data_extraction_reset(true, 0.68f);
 			raster_clear(0xFF000000u);
 			cc_r_begin_frame(CC_SCREEN_W, CC_SCREEN_H);

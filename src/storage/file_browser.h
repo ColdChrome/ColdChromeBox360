@@ -81,6 +81,8 @@ typedef struct {
 	uint32_t generation; // bumps each time a new index is swapped in
 	uint32_t dirs_scanned;
 	uint32_t truncated;  // items dropped because the index was full
+	uint8_t drives_found; // bit per cc_drive_t whose root opened during the scan (not in the cache:
+	                      // a loaded index derives it from its items)
 	cc_crate_item_t items[CC_CRATE_MAX_ITEMS];
 } cc_crate_index_t;
 
@@ -125,6 +127,12 @@ bool cc_browser_busy(void);
 bool cc_browser_poll(void);
 const cc_scan_progress_t *cc_browser_progress(void);
 const cc_crate_index_t *cc_browser_index(void);
+// What the current index covers, for empty-state text: "HDD1, USB0" (the drives that were present
+// when it was scanned, plus "N PINNED" in pinned-only mode), "NO DRIVES" if none, "" before the
+// first index. Core 0.
+void cc_browser_scanned_summary(char *out, size_t cap);
+// Generation of the last index swapped in, and whether at least one scan or cache load finished.
+bool cc_browser_has_index(void);
 
 // --- Worker-side building blocks (also used directly by tests) ------------------------------------
 void cc_scan_config_default(cc_scan_config_t *cfg);

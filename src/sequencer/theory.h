@@ -60,6 +60,11 @@ void cc_theory_generate_pattern(cc_song_t *song, uint32_t slot);
 void cc_theory_reroll(cc_song_t *song, uint64_t entropy);
 // Applies a genre profile's BPM range, swing, kits, vibe and scale.
 void cc_theory_apply_genre(cc_song_t *song, cc_genre_t genre);
+// The UI's genre selector: applies the profile and, when regenerate is true and the seed isn't
+// locked, regenerates every pattern from the seed in the new style (a locked seed keeps the notes
+// and changes only the sound: tempo, swing, kits, vibe, scale). Returns true if patterns changed.
+bool cc_theory_set_genre(cc_song_t *song, cc_genre_t genre, bool regenerate);
+cc_genre_t cc_theory_cycle_genre(cc_song_t *song, int32_t dir, bool regenerate);
 
 bool cc_theory_init(void); // returns true
 

@@ -9,9 +9,9 @@
 #include "xsdk/kernel.h"
 #include "xsdk/thread.h"
 #else
-#include <pthread.h>
 #include <stdlib.h>
 #endif
+#include <pthread.h>
 
 #if CC_TARGET_XBOX360
 
@@ -140,6 +140,38 @@ void cc_thread_sleep_ms(uint32_t ms)
 }
 
 #endif
+
+// --- May-block flag: one pthread key (KeTls slot on the console), created once. ------------------
+
+static pthread_key_t g_block_key;
+static pthread_once_t g_block_once = PTHREAD_ONCE_INIT;
+static bool g_block_key_ok;
+
+static void block_key_create(void)
+{
+	g_block_key_ok = pthread_key_create(&g_block_key, NULL) == 0;
+}
+
+// xsdk maps pthread keys straight onto KeTlsAlloc/KeTlsSetValue (src/pthread.c): no heap, unlike
+// pthread_self(), which callocs a record for threads not made by pthread_create (all of ours).
+void cc_thread_set_may_block(bool may_block)
+{
+	(void)pthread_once(&g_block_once, block_key_create);
+	if (g_block_key_ok) {
+		(void)pthread_setspecific(g_block_key, may_block ? (void *)1 : NULL);
+	} else {
+		static bool warned;
+		if (!warned)
+			CC_LOGE("thread", "no TLS slot for the may-block flag: LAN peer files can't be opened");
+		warned = true;
+	}
+}
+
+bool cc_thread_may_block(void)
+{
+	(void)pthread_once(&g_block_once, block_key_create);
+	return g_block_key_ok && pthread_getspecific(g_block_key) != NULL;
+}
 
 uint64_t cc_time_us(void)
 {

@@ -65,7 +65,8 @@ typedef struct {
 	uint32_t draws;
 	uint32_t text_draws;
 	uint32_t glyphs;
-	uint32_t overflows;
+	uint32_t overflows; // primitives dropped (only one bigger than a whole batch can be now)
+	uint32_t wraps;     // times the frame's GPU region filled and was reused after a GPU wait
 } cc_r_stats_t;
 
 // A colour ramp: n stops at positions 0..1 (ascending).

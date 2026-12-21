@@ -354,15 +354,54 @@ static void test_input(void)
 	raw.buttons = 0;
 	cc_pad_apply_xinput(&pad, &raw, true);
 	EXPECT(pad.released & CC_BTN_A);
-	// D-pad auto-repeat: press, then repeats after the delay at the rate.
-	raw.buttons = 0x0008; // right
-	int repeats = 0;
-	for (int i = 0; i < CC_REPEAT_DELAY + 4 * CC_REPEAT_RATE - 1; i++) {
-		cc_pad_apply_xinput(&pad, &raw, true);
-		if (pad.repeat & CC_BTN_DPAD_RIGHT)
-			repeats++;
+	// Auto-repeat is time based: press, first repeat after CC_REPEAT_DELAY_MS, then every
+	// CC_REPEAT_RATE_MS - the same at 60 Hz and at 30 Hz.
+	for (int hz = 60; hz >= 30; hz -= 30) {
+		const uint64_t frame_us = 1000000u / (uint64_t)hz;
+		uint64_t t = 1000000;
+		raw.buttons = 0;
+		cc_pad_apply_xinput_at(&pad, &raw, true, t);
+		raw.buttons = 0x0008; // right
+		int repeats = 0, all = 0;
+		const uint64_t end = t + (CC_REPEAT_DELAY_MS + 4 * CC_REPEAT_RATE_MS) * 1000u + frame_us / 2;
+		for (t += frame_us; t <= end; t += frame_us) {
+			cc_pad_apply_xinput_at(&pad, &raw, true, t);
+			repeats += (pad.repeat & CC_BTN_DPAD_RIGHT) != 0;
+			all += cc_pad_repeated(&pad, CC_BTN_DPAD_RIGHT);
+		}
+		EXPECT(repeats == 1 + 4 + 1 || repeats == 1 + 4); // press + repeats at 300, 360, 420, 480 (540 at the edge)
+		EXPECT(all == repeats);
+		EXPECT(cc_pad_held_ms(&pad, CC_BTN_DPAD_RIGHT) >= CC_REPEAT_DELAY_MS + 4 * CC_REPEAT_RATE_MS - 80);
 	}
-	EXPECT(repeats == 1 + 4);
+	// Any button can repeat through repeat_all; only the mask (D-pad by default) goes into repeat.
+	{
+		uint64_t t = 5000000;
+		raw.buttons = 0;
+		cc_pad_apply_xinput_at(&pad, &raw, true, t);
+		raw.buttons = 0x0200; // RB
+		int rb_all = 0, rb_masked = 0;
+		for (int i = 0; i <= 30; i++, t += 16667) { // 0.5 s at 60 Hz
+			cc_pad_apply_xinput_at(&pad, &raw, true, t);
+			rb_all += cc_pad_repeated(&pad, CC_BTN_RB);
+			rb_masked += (pad.repeat & CC_BTN_RB) != 0;
+		}
+		EXPECT(rb_masked == 1 && rb_all >= 1 + 3);
+		// A 250 ms hitch gives one pulse, not four.
+		const int before = rb_all;
+		t += 250000;
+		cc_pad_apply_xinput_at(&pad, &raw, true, t);
+		EXPECT(pad.repeat_all & CC_BTN_RB);
+		t += 16667;
+		cc_pad_apply_xinput_at(&pad, &raw, true, t);
+		EXPECT(!(pad.repeat_all & CC_BTN_RB) && before > 0);
+		cc_input_set_repeat_mask(CC_REPEAT_DEFAULT_MASK | CC_BTN_RB);
+		t += 60000;
+		cc_pad_apply_xinput_at(&pad, &raw, true, t);
+		EXPECT(pad.repeat & CC_BTN_RB);
+		cc_input_set_repeat_mask(CC_REPEAT_DEFAULT_MASK);
+		raw.buttons = 0x0008;
+		cc_pad_apply_xinput_at(&pad, &raw, true, t + 16667);
+	}
 	cc_pad_apply_xinput(&pad, &raw, false);
 	EXPECT(!pad.connected && pad.buttons == 0 && (pad.released & CC_BTN_DPAD_RIGHT));
 }
@@ -439,8 +478,14 @@ static void test_blades_frame(void)
 			EXPECT(st->glyphs > 20);
 		}
 	}
-	// Exit chord.
+	// Exit chord: Back + Start opens the "Exit?" dialog (the song isn't autosaved); A confirms.
 	raw.buttons = 0x0020 | 0x0010;
+	cc_pad_apply_xinput(&pad, &raw, true);
+	EXPECT(!cc_blades_input(&ui, &pad));
+	raw.buttons = 0;
+	cc_pad_apply_xinput(&pad, &raw, true);
+	EXPECT(!cc_blades_input(&ui, &pad));
+	raw.buttons = 0x1000; // A
 	cc_pad_apply_xinput(&pad, &raw, true);
 	EXPECT(cc_blades_input(&ui, &pad));
 }

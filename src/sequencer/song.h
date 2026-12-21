@@ -143,6 +143,80 @@ const char *cc_scale_name(cc_scale_t scale);
 // Total bars of the chain.
 uint32_t cc_song_chain_bars(const cc_song_t *song);
 
+// --- Editing API (Core 0) -----------------------------------------------------------------------
+// Plain, validated edits of the UI's song. None of them publishes or records history: the UI wraps
+// each user action as   cc_history_begin(song, &info); <edit>; cc_history_commit(song);
+// cc_song_publish(song);   and the Core 1 engine picks the change up on its next block. What the
+// engine does with each field (all verified by tests/host/test_seq_theory.c, test_song_edit_api):
+//   bpm            step timing from the next tick (the clock re-reads it every block)
+//   swing          16th offsets (clock.c cc_swing_offset_ticks) and the engine's groove
+//   genre          cc_theory_set_genre: BPM range, swing, scale, kits, vibe; optional regenerate
+//   energy         the energy gate (more/fewer hits, velocities) in pattern mode; in song mode the
+//                  chain block's energy ramp wins
+//   seed lock      cc_theory_reroll leaves a locked song untouched
+//   current pattern pattern mode: the queued change lands on the next bar line
+//   pattern length 16/32/48/64 steps; the playhead loops over it
+//   vibes          the master rack and the per-track insert racks switch at the next block
+//   master params  volume / filter / resonance / delay mix / sidechain pump, smoothed by the engine
+//   block mutes    a muted track in a chain block emits no events while that block plays
+
+// 40..300 BPM, rounded to 0.1. Returns the value set. NaN leaves it unchanged.
+float cc_song_set_bpm(cc_song_t *song, float bpm);
+float cc_song_nudge_bpm(cc_song_t *song, float delta);
+// amount < 0: the profile's own amount (CUSTOM keeps its current one, clamped 0.50..0.75; PUSHED
+// 0.40..0.50). Out-of-range profiles are ignored.
+void cc_song_set_swing(cc_song_t *song, cc_swing_profile_t profile, float amount);
+// Next/previous profile (dir +1 / -1, wraps). Returns the new one.
+cc_swing_profile_t cc_song_cycle_swing(cc_song_t *song, int32_t dir);
+// 0..1. Returns the value set.
+float cc_song_set_energy(cc_song_t *song, float energy);
+void cc_song_set_seed_lock(cc_song_t *song, bool locked);
+// Pattern being edited / looped in pattern mode (0..31 = A1..B16). False if out of range.
+bool cc_song_select_pattern(cc_song_t *song, uint32_t slot);
+// Length of a slot in steps, rounded up to whole bars, 16..64. Returns the length set (0 = bad slot).
+uint32_t cc_song_set_pattern_length(cc_song_t *song, uint32_t slot, uint32_t steps);
+// Adds (+1) or removes (-1) a 16-step page, 16..64 (no wrap). Returns the new length.
+uint32_t cc_song_step_pattern_pages(cc_song_t *song, uint32_t slot, int32_t dir);
+
+// Vibe FX. Out-of-range values are ignored; cycle wraps over NONE..WARM.
+void cc_song_set_master_vibe(cc_song_t *song, cc_vibe_t vibe);
+cc_vibe_t cc_song_cycle_master_vibe(cc_song_t *song, int32_t dir);
+bool cc_song_set_insert_vibe(cc_song_t *song, uint32_t track, cc_vibe_t vibe);
+cc_vibe_t cc_song_cycle_insert_vibe(cc_song_t *song, uint32_t track, int32_t dir);
+const char *cc_vibe_display_name(cc_vibe_t vibe); // "OFF", "LO-FI TAPE", "COLD STERILE", "WARM FRENCH"
+
+// Master macros (the Vibe FX master plate / live sticks).
+typedef enum {
+	CC_MASTER_VOLUME = 0,   // 0..1.5
+	CC_MASTER_FILTER,       // 0..1 (1 = open)
+	CC_MASTER_RESONANCE,    // 0..1
+	CC_MASTER_DELAY_MIX,    // 0..1
+	CC_MASTER_SIDECHAIN,    // 0..1 pump depth
+	CC_MASTER_PARAM_COUNT,
+} cc_master_param_t;
+float cc_song_master_param(const cc_song_t *song, cc_master_param_t p);
+// Clamped to the range above; returns the value set (0 for a bad p).
+float cc_song_set_master_param(cc_song_t *song, cc_master_param_t p, float value);
+const char *cc_master_param_name(cc_master_param_t p); // "MASTER VOL", "FILTER", ...
+
+// Per-track mixer (any track). Volume 0..1.5, pan -1..1. False for a bad track.
+bool cc_song_set_track_volume(cc_song_t *song, uint32_t track, float volume);
+bool cc_song_set_track_pan(cc_song_t *song, uint32_t track, float pan);
+
+// Arranger blocks (index < chain_length). False for a bad block/track.
+bool cc_song_block_set_mute(cc_song_t *song, uint32_t block, uint32_t track, bool muted);
+bool cc_song_block_toggle_mute(cc_song_t *song, uint32_t block, uint32_t track);
+bool cc_song_block_muted(const cc_song_t *song, uint32_t block, uint32_t track);
+bool cc_song_block_set_energy(cc_song_t *song, uint32_t block, float start, float end); // 0..1 ramp
+bool cc_song_block_set_filter(cc_song_t *song, uint32_t block, float start, float end); // 0..1 sweep
+bool cc_song_block_set_bars(cc_song_t *song, uint32_t block, uint32_t bars);            // 1..16
+bool cc_song_block_set_pattern(cc_song_t *song, uint32_t block, uint32_t slot);
+// Inserts a block at index (<= chain_length): pattern slot, bars 1..16, energy = song energy, filter
+// open, no mutes. False when the chain is full.
+bool cc_song_block_insert(cc_song_t *song, uint32_t index, uint32_t slot, uint32_t bars);
+// Removes a block; later blocks move up. False for a bad index.
+bool cc_song_block_delete(cc_song_t *song, uint32_t index);
+
 // --- Snapshot handover (lock-free triple buffer, one writer: Core 0, one reader: Core 1) --------
 void cc_song_exchange_init(const cc_song_t *initial);
 // Copies *song into the free slot and publishes it. Core 0 only.

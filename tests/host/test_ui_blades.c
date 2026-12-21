@@ -18,6 +18,7 @@
 #include "ui/renderer.h"
 #include "ui/theme.h"
 #include "ui/ui_data.h"
+#include "storage/crate_digger.h"
 #include "storage/project.h"
 #include "storage/vfs.h"
 #include "storage/vault.h"
@@ -431,21 +432,33 @@ static void test_media_vault(void)
 	tap(CC_BTN_LB);
 	tap(CC_BTN_BACK); // Return to Groovebox
 	EXPECT(!g_ui.vault_open);
-	// X sends the title's audio to the Crate Digger.
+	// X on a placeholder title (nothing scanned) says there is nothing to send, and stays.
 	tap(CC_BTN_START);
 	tap(CC_BTN_X);
-	EXPECT(!g_ui.vault_open && g_ui.view == CC_VIEW_CRATE_DIGGER);
+	EXPECT(g_ui.vault_open && strstr(g_ui.status, "Nothing to send") != NULL);
 }
 
 static void test_exit_chord(void)
 {
 	fresh();
 	poll(CC_BTN_BACK);
-	EXPECT(poll(CC_BTN_BACK | CC_BTN_START));
-	// Releasing the chord opens neither overlay.
+	// The chord asks first (no autosave: the song would be lost).
+	EXPECT(!poll(CC_BTN_BACK | CC_BTN_START));
+	EXPECT(g_ui.quit_open);
+	// Releasing the chord opens neither overlay and keeps the question up.
 	poll(CC_BTN_START);
 	poll(0);
-	EXPECT(!g_ui.qm_open && !g_ui.vault_open);
+	EXPECT(!g_ui.qm_open && !g_ui.vault_open && g_ui.quit_open);
+	EXPECT(draw_frame()->overflows == 0);
+	// B cancels (with a toast), nothing else reacts to it.
+	EXPECT(!poll(CC_BTN_B));
+	poll(0);
+	EXPECT(!g_ui.quit_open && g_ui.status_t > 0.0f && strstr(g_ui.status, "cancel"));
+	// Again, and A exits.
+	poll(CC_BTN_BACK);
+	EXPECT(!poll(CC_BTN_BACK | CC_BTN_START));
+	poll(0);
+	EXPECT(poll(CC_BTN_A));
 }
 
 static void test_live_and_macros(void)
@@ -894,6 +907,280 @@ static void test_ui_caches_steady(void)
 	EXPECT(draw_frame()->glyphs == glyphs);
 }
 
+
+// --- Pass-2 QA fixes ---------------------------------------------------------------------------------------
+
+// Nothing ever vanishes for lack of vertex room: the heaviest combination (Sequencer + all-steps
+// flash + a blade transition + the vault swinging in, every view pair, both states) draws with zero
+// dropped primitives, and a frame far past the region's size wraps instead of dropping.
+static void test_no_dropped_geometry(void)
+{
+	uint32_t worst = 0;
+	for (int demo = 0; demo < 2; demo++) {
+		for (int from = 0; from < CC_VIEW_COUNT; from++) {
+			for (int how = 0; how < 2; how++) {
+				for (int extra = 0; extra < 3; extra++) {
+					cc_theme_init(CC_THEME_LIGHT);
+					cc_blades_init(&g_ui);
+					if (demo)
+						cc_blades_demo_state(&g_ui);
+					cc_blades_show(&g_ui, (cc_view_t)from);
+					ui_flash_all(&g_ui);
+					g_ui.prev_view = (cc_view_t)from;
+					g_ui.view = CC_VIEW_SEQUENCER;
+					g_ui.transition = how ? CC_TRANS_SWEEP : CC_TRANS_SLIDE;
+					g_ui.trans_t = 0.5f;
+					if (extra == 1) {
+						g_ui.vault_open = true;
+						g_ui.vault_t = 0.5f;
+					} else if (extra == 2) {
+						ui_ip_open(&g_ui);
+					}
+					ui_set_status(&g_ui, "Pasted into Pattern A1");
+					g_ui.status_t = g_ui.status_dur * 0.5f;
+					const cc_r_stats_t *st = draw_frame();
+					EXPECT(st->overflows == 0);
+					worst = st->vertices > worst ? st->vertices : worst;
+				}
+			}
+		}
+	}
+	fprintf(stderr, "  heaviest flash + transition + overlay frame: %u vertices (region %u)\n", (unsigned)worst,
+		(unsigned)CC_R_MAX_VERTICES);
+	// Stress: 1.5x the region in one frame. Every quad is drawn (the region wraps after a GPU wait).
+	const uint32_t quads = CC_R_MAX_VERTICES * 3 / 8;
+	cc_r_begin_frame(CC_SCREEN_W, CC_SCREEN_H);
+	for (uint32_t i = 0; i < quads; i++)
+		cc_r_rect((float)(i % 1200), (float)(i % 700), 4, 4, cc_rgb_hex(0xFFFFFF, 1.0f));
+	cc_r_end_frame();
+	const cc_r_stats_t *st = cc_r_stats();
+	EXPECT(st->overflows == 0);
+	EXPECT(st->wraps >= 1);
+	EXPECT(st->vertices == quads * 4);
+	// The clip stays the full screen at the start of every frame.
+	float clip[4];
+	cc_r_begin_frame(CC_SCREEN_W, CC_SCREEN_H);
+	cc_r_current_clip(clip);
+	EXPECT(clip[0] == 0.0f && clip[1] == 0.0f && clip[2] == (float)CC_SCREEN_W && clip[3] == (float)CC_SCREEN_H);
+	cc_r_end_frame();
+}
+
+// Every action's result is drawn: a 160-character message survives whole, the toast draws over
+// everything in both themes, fades by time, and the extraction toast stays docked while a rip runs.
+static void test_status_toast(void)
+{
+	fresh();
+	char longmsg[200];
+	memset(longmsg, 'x', sizeof longmsg);
+	for (int i = 10; i < 150; i += 11)
+		longmsg[i] = ' ';
+	longmsg[155] = 0;
+	ui_set_status(&g_ui, longmsg);
+	EXPECT(strlen(g_ui.status) == 155);
+	EXPECT(g_ui.status_t > 2.0f && g_ui.status_t <= 6.0f);
+	for (int theme = 0; theme < 2; theme++) {
+		cc_theme_init(theme ? CC_THEME_DARK : CC_THEME_LIGHT);
+		const uint32_t g0 = draw_frame()->glyphs;
+		EXPECT(g0 > 150);
+	}
+	cc_theme_init(CC_THEME_LIGHT);
+	// Undo with nothing to undo says so.
+	fresh();
+	EXPECT(!ui_undo(&g_ui));
+	EXPECT(strstr(g_ui.status, "Nothing to undo") != NULL && g_ui.status_t > 0.0f);
+	for (int i = 0; i < 70; i++)
+		cc_blades_update(&g_ui, 0.1f, NULL);
+	EXPECT(g_ui.status_t <= 0.0f);
+	// The extraction toast is docked for the whole rip (not only after the menu closes).
+	cc_ui_data_extraction_reset(true, 0.3f);
+	for (int i = 0; i < 40; i++)
+		cc_blades_update(&g_ui, 0.25f, NULL);
+	EXPECT(g_ui.toast_t > 0.99f);
+	cc_ui_data_extraction_reset(false, 0.0f);
+	// The step cursor is visible at boot.
+	fresh();
+	EXPECT(g_ui.cursor_idle < 1.0f);
+}
+
+// A fresh console (no demo state, nothing scanned, no disc, no lab sample) draws an explanation in
+// every panel instead of an empty frame, and the Community pages say OFFLINE.
+static void test_fresh_console_pages(void)
+{
+	for (int theme = 0; theme < 2; theme++) {
+		for (int v = 0; v < CC_VIEW_COUNT; v++) {
+			fresh();
+			cc_theme_init(theme ? CC_THEME_DARK : CC_THEME_LIGHT);
+			cc_blades_show(&g_ui, (cc_view_t)v);
+			const cc_r_stats_t *st = draw_frame();
+			EXPECT(st->overflows == 0);
+			EXPECT(st->glyphs > 150);
+		}
+	}
+	cc_theme_init(CC_THEME_LIGHT);
+	fresh();
+	cc_blades_show(&g_ui, CC_VIEW_COMMUNITY);
+	tap(CC_BTN_A);
+	EXPECT(strstr(g_ui.status, "OFFLINE") != NULL);
+	// Song Player: Y (Chop & Slice), LT / RT (stretch) and RS (preview) explain the empty lab;
+	// RS with no lab sample stays play / pause.
+	fresh();
+	cc_blades_show(&g_ui, CC_VIEW_SONG_PLAYER);
+	tap(CC_BTN_Y);
+	EXPECT(strstr(g_ui.status, "Chop & Slice") != NULL);
+	tap_trigger(false, true);
+	EXPECT(strstr(g_ui.status, "Time Stretch") != NULL);
+	tap(CC_BTN_X);
+	EXPECT(strstr(g_ui.status, "rip") != NULL || strstr(g_ui.status, "Rip") != NULL || strstr(g_ui.status, "Ripping") != NULL);
+	// Crate Digger LT / RT zoom.
+	cc_blades_show(&g_ui, CC_VIEW_CRATE_DIGGER);
+	tap_trigger(false, true);
+	EXPECT(strstr(g_ui.status, "Zoom") != NULL);
+}
+
+static void qm_row(uint32_t row)
+{
+	g_ui.qm_open = true;
+	g_ui.qm_t = 1.0f;
+	g_ui.qm_sel = row;
+}
+
+// SONG SETTINGS in the Quick Menu: every value changes by D-pad, each change is one undo step.
+static void test_song_settings(void)
+{
+	fresh();
+	const float bpm = g_ui.song.bpm;
+	qm_row(CC_QM_TEMPO);
+	tap(CC_BTN_DPAD_RIGHT);
+	EXPECT(fabsf(g_ui.song.bpm - ((float)(int)(bpm + 0.5f) + 1.0f)) < 0.01f);
+	EXPECT(strstr(g_ui.status, "Tempo") != NULL);
+	EXPECT(draw_frame()->overflows == 0);
+	EXPECT(ui_undo(&g_ui));
+	EXPECT(fabsf(g_ui.song.bpm - bpm) < 0.01f);
+	qm_row(CC_QM_LENGTH);
+	tap(CC_BTN_DPAD_RIGHT);
+	EXPECT(cc_pattern_length(&g_ui.song.patterns[g_ui.song.current_pattern]) == 32);
+	tap(CC_BTN_DPAD_RIGHT);
+	tap(CC_BTN_DPAD_RIGHT);
+	EXPECT(cc_pattern_length(&g_ui.song.patterns[g_ui.song.current_pattern]) == CC_STEPS_MAX);
+	qm_row(CC_QM_PATTERN);
+	tap(CC_BTN_DPAD_RIGHT);
+	EXPECT(g_ui.song.current_pattern == 1);
+	const uint8_t genre = g_ui.song.genre;
+	qm_row(CC_QM_GENRE);
+	tap(CC_BTN_A);
+	EXPECT(g_ui.song.genre != genre);
+	qm_row(CC_QM_SEED_LOCK);
+	const bool lock = g_ui.song.seed_locked;
+	tap(CC_BTN_A);
+	EXPECT(g_ui.song.seed_locked != lock);
+	qm_row(CC_QM_VIBE);
+	const uint8_t vibe = g_ui.song.master_vibe;
+	tap(CC_BTN_DPAD_RIGHT);
+	EXPECT(g_ui.song.master_vibe == (vibe + 1) % CC_VIBE_COUNT);
+	for (uint32_t r = 0; r < CC_QM_ROW_COUNT; r++) {
+		qm_row(r);
+		EXPECT(draw_frame()->overflows == 0);
+	}
+	// LB / RB switch blades from the menu (its legend).
+	qm_row(CC_QM_UNDO);
+	const cc_view_t v = g_ui.view;
+	tap(CC_BTN_RB);
+	EXPECT(!g_ui.qm_open && g_ui.view != v);
+}
+
+// Drum Synths: Y cycles the five kits, LT solos and RT mutes (the legend's order).
+static void test_drum_controls(void)
+{
+	fresh();
+	cc_blades_show(&g_ui, CC_VIEW_DRUM_SYNTHS);
+	const uint8_t k0 = g_ui.song.tracks[g_ui.drum_voice].kit;
+	for (int i = 0; i < CC_KIT_COUNT; i++) {
+		tap(CC_BTN_Y);
+		EXPECT(i == CC_KIT_COUNT - 1 || g_ui.song.tracks[g_ui.drum_voice].kit != k0);
+	}
+	EXPECT(g_ui.song.tracks[g_ui.drum_voice].kit == k0);
+	tap_trigger(true, false);
+	EXPECT(g_ui.song.tracks[g_ui.drum_voice].solo && !g_ui.song.tracks[g_ui.drum_voice].mute);
+	tap_trigger(false, true);
+	EXPECT(g_ui.song.tracks[g_ui.drum_voice].mute);
+}
+
+// Arranger: the TEMPO / MUTES row mutes a track in a block, the ENERGY row ramps it, both undoable.
+static void test_arranger_mutes(void)
+{
+	fresh();
+	cc_blades_show(&g_ui, CC_VIEW_ARRANGER);
+	EXPECT(g_ui.song.chain_length > 0);
+	tap(CC_BTN_DPAD_DOWN); // blocks -> mutes
+	tap(CC_BTN_DPAD_RIGHT); // track 2
+	tap(CC_BTN_A);
+	EXPECT(g_ui.song.chain[g_ui.arr_block].mute_mask == 2u);
+	EXPECT(draw_frame()->overflows == 0);
+	EXPECT(ui_undo(&g_ui));
+	EXPECT(g_ui.song.chain[g_ui.arr_block].mute_mask == 0u);
+	tap(CC_BTN_DPAD_DOWN); // energy
+	const float e = g_ui.song.chain[g_ui.arr_block].energy_end;
+	tap_trigger(false, true);
+	EXPECT(g_ui.song.chain[g_ui.arr_block].energy_end > e || e >= 1.0f);
+	EXPECT(draw_frame()->overflows == 0);
+}
+
+// MIDI over the LAN drives the transport and the tempo.
+static void test_midi_transport(void)
+{
+	fresh();
+	cc_midi_msg_t m;
+	memset(&m, 0, sizeof m);
+	m.status = 0xFA;
+	cc_blades_midi(&g_ui, &m, 1, NULL);
+	EXPECT(g_ui.playing);
+	m.status = 0xFC;
+	cc_blades_midi(&g_ui, &m, 1, NULL);
+	EXPECT(!g_ui.playing);
+	cc_midi_clock_t c;
+	memset(&c, 0, sizeof c);
+	c.running = true;
+	c.bpm = 133.0f;
+	cc_blades_midi(&g_ui, NULL, 0, &c);
+	EXPECT(fabsf(g_ui.song.bpm - 133.0f) < 0.01f);
+}
+
+
+// The Chop Lab with a real sample (left loaded by the storage suite's Crate Digger flow when it ran
+// first): the Song Player chops it (transients, then the 16th grid), picks slices, and both the
+// slicer and the lab panel draw its real waveform.
+static void test_chop_lab_live(void)
+{
+	if (!cc_crate_lab_ready() || cc_crate_busy() || !cc_crate_lab()->src) {
+		fprintf(stderr, "  (no lab sample loaded by an earlier suite: skipped)\n");
+		return;
+	}
+	fresh();
+	cc_blades_show(&g_ui, CC_VIEW_SONG_PLAYER);
+	EXPECT(draw_frame()->overflows == 0);
+	tap(CC_BTN_Y); // transients
+	EXPECT(strstr(g_ui.status, "Chop & Slice") != NULL);
+	tap(CC_BTN_Y); // 16th grid
+	EXPECT(cc_crate_lab()->slice_count > 0);
+	const uint32_t sel = cc_crate_lab()->selected;
+	tap(CC_BTN_DPAD_RIGHT);
+	EXPECT(cc_crate_lab()->slice_count == 1 || cc_crate_lab()->selected != sel);
+	EXPECT(ui_lab_wave(true, 200) != NULL && ui_lab_wave(true, 200)->n == 200);
+	for (int theme = 0; theme < 2; theme++) {
+		cc_theme_init(theme ? CC_THEME_DARK : CC_THEME_LIGHT);
+		EXPECT(draw_frame()->overflows == 0);
+		cc_blades_show(&g_ui, CC_VIEW_CRATE_DIGGER);
+		EXPECT(draw_frame()->overflows == 0);
+		g_ui.crate_zoom = 1;
+		EXPECT(draw_frame()->overflows == 0);
+		cc_blades_show(&g_ui, CC_VIEW_SONG_PLAYER);
+	}
+	cc_theme_init(CC_THEME_LIGHT);
+	// LT / RT set a stretch target from the song's tempo.
+	tap_trigger(false, true);
+	EXPECT(g_ui.stretch_bpm >= 40.0f && g_ui.stretch_due > 0.0f);
+}
+
 void test_suite_ui_blades(void)
 {
 	RUN(test_font_metrics);
@@ -915,5 +1202,13 @@ void test_suite_ui_blades(void)
 	RUN(test_peers_manual_ip);
 	RUN(test_peers_crate_and_song);
 	RUN(test_storage_controls);
+	RUN(test_no_dropped_geometry);
+	RUN(test_status_toast);
+	RUN(test_fresh_console_pages);
+	RUN(test_song_settings);
+	RUN(test_drum_controls);
+	RUN(test_arranger_mutes);
+	RUN(test_midi_transport);
+	RUN(test_chop_lab_live);
 	cc_theme_init(CC_THEME_LIGHT);
 }

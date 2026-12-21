@@ -357,6 +357,7 @@ bool cc_scan_run(const cc_scan_config_t *cfg, cc_crate_index_t *out, const bool 
 	s->progress = progress;
 	out->count = 0;
 	out->truncated = 0;
+	out->drives_found = 0;
 	cc_scan_config_t c = *cfg;
 	if (c.max_depth < 1)
 		c.max_depth = 1;
@@ -369,13 +370,25 @@ bool cc_scan_run(const cc_scan_config_t *cfg, cc_crate_index_t *out, const bool 
 				continue;
 			char root[16];
 			snprintf(root, sizeof root, "%s\\", cc_vfs_drive_prefix((cc_drive_t)d));
+			cc_dir_t probe;
+			if (cc_dir_open(&probe, root)) {
+				cc_dir_close(&probe);
+				out->drives_found |= (uint8_t)(1u << d);
+			}
 			walk(s, root, 0); // a missing drive just fails to open (ENOENT)
 		}
 	}
 	s->pinned_root = true;
 	for (uint32_t i = 0; i < c.pinned_count && i < CC_PINNED_MAX && !cancelled(s); i++)
-		if (c.pinned[i][0])
+		if (c.pinned[i][0]) {
+			const cc_drive_t pd = cc_vfs_drive_of(c.pinned[i]);
+			cc_dir_t probe;
+			if ((unsigned)pd < CC_DRIVE_COUNT && cc_dir_open(&probe, c.pinned[i])) {
+				cc_dir_close(&probe);
+				out->drives_found |= (uint8_t)(1u << pd);
+			}
 			walk(s, c.pinned[i], 0);
+		}
 	out->dirs_scanned = s->dirs;
 	if (progress) {
 		cc_scan_progress_t p;
@@ -649,6 +662,12 @@ static void load_job(void *context)
 {
 	(void)context;
 	g_job_ok = cc_index_load(CC_INDEX_PATH, g_back, &g_loaded_config);
+	if (g_job_ok) {
+		g_back->drives_found = 0;
+		for (uint32_t i = 0; i < g_back->count; i++)
+			if (g_back->items[i].drive < CC_DRIVE_COUNT)
+				g_back->drives_found |= (uint8_t)(1u << g_back->items[i].drive);
+	}
 	cc_scan_progress_t p;
 	memset(&p, 0, sizeof p);
 	p.done = 1;
@@ -777,6 +796,41 @@ const cc_scan_progress_t *cc_browser_progress(void)
 const cc_crate_index_t *cc_browser_index(void)
 {
 	return g_front;
+}
+
+bool cc_browser_has_index(void)
+{
+	return g_front->generation != 0;
+}
+
+void cc_browser_scanned_summary(char *out, size_t cap)
+{
+	if (!cap)
+		return;
+	out[0] = 0;
+	if (!cc_browser_has_index())
+		return;
+	size_t used = 0;
+	for (uint32_t d = 0; d < CC_DRIVE_COUNT; d++) {
+		if (!(g_front->drives_found & (1u << d)))
+			continue;
+		char name[16];
+		cc_str_copy(name, sizeof name, cc_vfs_drive_display((cc_drive_t)d));
+		const size_t nl = strlen(name);
+		if (nl && name[nl - 1] == ':')
+			name[nl - 1] = 0; // "HDD1:" -> "HDD1"
+		const int n = snprintf(out + used, cap - used, "%s%s", used ? ", " : "", name);
+		if (n < 0 || (size_t)n >= cap - used)
+			break;
+		used += (size_t)n;
+	}
+	if (g_config.mode == CC_SCAN_PINNED_ONLY && used < cap) {
+		const int n = snprintf(out + used, cap - used, "%s%u PINNED", used ? ", " : "", (unsigned)g_config.pinned_count);
+		if (n > 0 && (size_t)n < cap - used)
+			used += (size_t)n;
+	}
+	if (!used)
+		cc_str_copy(out, cap, "NO DRIVES");
 }
 
 const char *cc_item_kind_name(cc_item_kind_t kind)

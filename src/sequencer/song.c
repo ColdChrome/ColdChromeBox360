@@ -95,6 +95,283 @@ void cc_song_init_default(cc_song_t *song)
 	}
 }
 
+// --- Editing API ------------------------------------------------------------------------------
+
+static float clampf_sane(float v, float lo, float hi, float fallback)
+{
+	if (v != v)
+		return fallback;
+	return v < lo ? lo : v > hi ? hi : v;
+}
+
+float cc_song_set_bpm(cc_song_t *song, float bpm)
+{
+	if (bpm == bpm) {
+		bpm = clampf_sane(bpm, 40.0f, 300.0f, 120.0f);
+		song->bpm = (float)(int32_t)(bpm * 10.0f + 0.5f) / 10.0f;
+	}
+	return song->bpm;
+}
+
+float cc_song_nudge_bpm(cc_song_t *song, float delta)
+{
+	return cc_song_set_bpm(song, clampf_sane(song->bpm, 40.0f, 300.0f, 120.0f) + delta);
+}
+
+void cc_song_set_swing(cc_song_t *song, cc_swing_profile_t profile, float amount)
+{
+	static const float k_default[CC_SWING_COUNT] = { 0.50f, 0.54f, 0.58f, 0.62f, 0.66f, 0.71f, 0.60f, 0.58f, 0.58f,
+		0.46f };
+	if ((unsigned)profile >= CC_SWING_COUNT)
+		return;
+	if (profile == CC_SWING_MPC_CUSTOM) {
+		const float cur = song->swing_profile == CC_SWING_MPC_CUSTOM ? song->swing_amount : k_default[profile];
+		song->swing_amount = clampf_sane(amount >= 0.0f ? amount : cur, 0.50f, 0.75f, 0.60f);
+	} else if (profile == CC_SWING_PUSHED) {
+		const float cur = song->swing_profile == CC_SWING_PUSHED ? song->swing_amount : k_default[profile];
+		song->swing_amount = clampf_sane(amount >= 0.0f ? amount : cur, 0.40f, 0.50f, 0.46f);
+	} else {
+		song->swing_amount = k_default[profile];
+	}
+	song->swing_profile = (uint8_t)profile;
+}
+
+cc_swing_profile_t cc_song_cycle_swing(cc_song_t *song, int32_t dir)
+{
+	const int32_t n = CC_SWING_COUNT;
+	int32_t p = song->swing_profile < CC_SWING_COUNT ? (int32_t)song->swing_profile : 0;
+	p = ((p + (dir < 0 ? -1 : 1)) % n + n) % n;
+	cc_song_set_swing(song, (cc_swing_profile_t)p, -1.0f);
+	return (cc_swing_profile_t)p;
+}
+
+float cc_song_set_energy(cc_song_t *song, float energy)
+{
+	song->energy = clampf_sane(energy, 0.0f, 1.0f, song->energy);
+	return song->energy;
+}
+
+void cc_song_set_seed_lock(cc_song_t *song, bool locked)
+{
+	song->seed_locked = locked ? 1 : 0;
+}
+
+bool cc_song_select_pattern(cc_song_t *song, uint32_t slot)
+{
+	if (slot >= CC_PATTERN_SLOTS)
+		return false;
+	song->current_pattern = (uint8_t)slot;
+	return true;
+}
+
+uint32_t cc_song_set_pattern_length(cc_song_t *song, uint32_t slot, uint32_t steps)
+{
+	if (slot >= CC_PATTERN_SLOTS)
+		return 0;
+	cc_pattern_set_length(&song->patterns[slot], steps);
+	return cc_pattern_length(&song->patterns[slot]);
+}
+
+uint32_t cc_song_step_pattern_pages(cc_song_t *song, uint32_t slot, int32_t dir)
+{
+	if (slot >= CC_PATTERN_SLOTS)
+		return 0;
+	int32_t len = (int32_t)cc_pattern_length(&song->patterns[slot]) + (dir < 0 ? -16 : dir > 0 ? 16 : 0);
+	len = len < 16 ? 16 : len > CC_STEPS_MAX ? CC_STEPS_MAX : len;
+	return cc_song_set_pattern_length(song, slot, (uint32_t)len);
+}
+
+static uint8_t cycle_vibe(uint8_t v, int32_t dir)
+{
+	const int32_t n = CC_VIBE_COUNT;
+	const int32_t cur = v < CC_VIBE_COUNT ? (int32_t)v : 0;
+	return (uint8_t)(((cur + (dir < 0 ? -1 : 1)) % n + n) % n);
+}
+
+void cc_song_set_master_vibe(cc_song_t *song, cc_vibe_t vibe)
+{
+	if ((unsigned)vibe < CC_VIBE_COUNT)
+		song->master_vibe = (uint8_t)vibe;
+}
+
+cc_vibe_t cc_song_cycle_master_vibe(cc_song_t *song, int32_t dir)
+{
+	song->master_vibe = cycle_vibe(song->master_vibe, dir);
+	return (cc_vibe_t)song->master_vibe;
+}
+
+bool cc_song_set_insert_vibe(cc_song_t *song, uint32_t track, cc_vibe_t vibe)
+{
+	if (track >= CC_TRACKS || (unsigned)vibe >= CC_VIBE_COUNT)
+		return false;
+	song->tracks[track].insert_vibe = (uint8_t)vibe;
+	return true;
+}
+
+cc_vibe_t cc_song_cycle_insert_vibe(cc_song_t *song, uint32_t track, int32_t dir)
+{
+	if (track >= CC_TRACKS)
+		return CC_VIBE_NONE;
+	song->tracks[track].insert_vibe = cycle_vibe(song->tracks[track].insert_vibe, dir);
+	return (cc_vibe_t)song->tracks[track].insert_vibe;
+}
+
+const char *cc_vibe_display_name(cc_vibe_t vibe)
+{
+	static const char *const k[CC_VIBE_COUNT] = { "OFF", "LO-FI TAPE", "COLD STERILE", "WARM FRENCH" };
+	return (unsigned)vibe < CC_VIBE_COUNT ? k[vibe] : "?";
+}
+
+static float *master_field(cc_song_t *song, cc_master_param_t p)
+{
+	switch (p) {
+	case CC_MASTER_VOLUME:
+		return &song->master_volume;
+	case CC_MASTER_FILTER:
+		return &song->master_filter;
+	case CC_MASTER_RESONANCE:
+		return &song->master_resonance;
+	case CC_MASTER_DELAY_MIX:
+		return &song->delay_mix;
+	case CC_MASTER_SIDECHAIN:
+		return &song->sidechain_pump;
+	default:
+		return NULL;
+	}
+}
+
+float cc_song_master_param(const cc_song_t *song, cc_master_param_t p)
+{
+	const float *f = master_field((cc_song_t *)song, p);
+	return f ? *f : 0.0f;
+}
+
+float cc_song_set_master_param(cc_song_t *song, cc_master_param_t p, float value)
+{
+	float *f = master_field(song, p);
+	if (!f)
+		return 0.0f;
+	*f = clampf_sane(value, 0.0f, p == CC_MASTER_VOLUME ? 1.5f : 1.0f, *f);
+	return *f;
+}
+
+const char *cc_master_param_name(cc_master_param_t p)
+{
+	static const char *const k[CC_MASTER_PARAM_COUNT] = { "MASTER VOL", "FILTER", "RESONANCE", "DELAY MIX",
+		"SIDECHAIN PUMP" };
+	return (unsigned)p < CC_MASTER_PARAM_COUNT ? k[p] : "?";
+}
+
+bool cc_song_set_track_volume(cc_song_t *song, uint32_t track, float volume)
+{
+	if (track >= CC_TRACKS)
+		return false;
+	song->tracks[track].volume = clampf_sane(volume, 0.0f, 1.5f, song->tracks[track].volume);
+	return true;
+}
+
+bool cc_song_set_track_pan(cc_song_t *song, uint32_t track, float pan)
+{
+	if (track >= CC_TRACKS)
+		return false;
+	song->tracks[track].pan = clampf_sane(pan, -1.0f, 1.0f, song->tracks[track].pan);
+	return true;
+}
+
+static cc_chain_block_t *block_at(cc_song_t *song, uint32_t block)
+{
+	const uint32_t n = song->chain_length < CC_CHAIN_MAX ? song->chain_length : CC_CHAIN_MAX;
+	return block < n ? &song->chain[block] : NULL;
+}
+
+bool cc_song_block_set_mute(cc_song_t *song, uint32_t block, uint32_t track, bool muted)
+{
+	cc_chain_block_t *b = block_at(song, block);
+	if (!b || track >= CC_TRACKS)
+		return false;
+	if (muted)
+		b->mute_mask |= (uint8_t)(1u << track);
+	else
+		b->mute_mask &= (uint8_t)~(1u << track);
+	return true;
+}
+
+bool cc_song_block_toggle_mute(cc_song_t *song, uint32_t block, uint32_t track)
+{
+	return cc_song_block_set_mute(song, block, track, !cc_song_block_muted(song, block, track));
+}
+
+bool cc_song_block_muted(const cc_song_t *song, uint32_t block, uint32_t track)
+{
+	const cc_chain_block_t *b = block_at((cc_song_t *)song, block);
+	return b && track < CC_TRACKS && ((b->mute_mask >> track) & 1u);
+}
+
+bool cc_song_block_set_energy(cc_song_t *song, uint32_t block, float start, float end)
+{
+	cc_chain_block_t *b = block_at(song, block);
+	if (!b)
+		return false;
+	b->energy_start = clampf_sane(start, 0.0f, 1.0f, b->energy_start);
+	b->energy_end = clampf_sane(end, 0.0f, 1.0f, b->energy_end);
+	return true;
+}
+
+bool cc_song_block_set_filter(cc_song_t *song, uint32_t block, float start, float end)
+{
+	cc_chain_block_t *b = block_at(song, block);
+	if (!b)
+		return false;
+	b->filter_start = clampf_sane(start, 0.0f, 1.0f, b->filter_start);
+	b->filter_end = clampf_sane(end, 0.0f, 1.0f, b->filter_end);
+	return true;
+}
+
+bool cc_song_block_set_bars(cc_song_t *song, uint32_t block, uint32_t bars)
+{
+	cc_chain_block_t *b = block_at(song, block);
+	if (!b)
+		return false;
+	b->bars = (uint8_t)(bars < 1 ? 1 : bars > 16 ? 16 : bars);
+	return true;
+}
+
+bool cc_song_block_set_pattern(cc_song_t *song, uint32_t block, uint32_t slot)
+{
+	cc_chain_block_t *b = block_at(song, block);
+	if (!b || slot >= CC_PATTERN_SLOTS)
+		return false;
+	b->pattern = (uint8_t)slot;
+	return true;
+}
+
+bool cc_song_block_insert(cc_song_t *song, uint32_t index, uint32_t slot, uint32_t bars)
+{
+	const uint32_t n = song->chain_length < CC_CHAIN_MAX ? song->chain_length : CC_CHAIN_MAX;
+	if (n >= CC_CHAIN_MAX || index > n || slot >= CC_PATTERN_SLOTS)
+		return false;
+	memmove(&song->chain[index + 1], &song->chain[index], (n - index) * sizeof song->chain[0]);
+	cc_chain_block_t *b = &song->chain[index];
+	memset(b, 0, sizeof *b);
+	b->pattern = (uint8_t)slot;
+	b->bars = (uint8_t)(bars < 1 ? 1 : bars > 16 ? 16 : bars);
+	b->energy_start = b->energy_end = clampf_sane(song->energy, 0.0f, 1.0f, 0.5f);
+	b->filter_start = b->filter_end = 1.0f;
+	song->chain_length = (uint16_t)(n + 1);
+	return true;
+}
+
+bool cc_song_block_delete(cc_song_t *song, uint32_t index)
+{
+	const uint32_t n = song->chain_length < CC_CHAIN_MAX ? song->chain_length : CC_CHAIN_MAX;
+	if (index >= n)
+		return false;
+	memmove(&song->chain[index], &song->chain[index + 1], (n - index - 1) * sizeof song->chain[0]);
+	memset(&song->chain[n - 1], 0, sizeof song->chain[0]);
+	song->chain_length = (uint16_t)(n - 1);
+	return true;
+}
+
 // --- Triple buffer ----------------------------------------------------------------------------
 // g_state packs the shared slot index (bits 0-1) and a "fresh" flag (bit 2). The writer owns
 // g_back, the reader owns g_front; they swap with the shared slot atomically.

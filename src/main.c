@@ -12,7 +12,7 @@
 //   6. xsdk audio client and the feeder on hw thread 2: it reads the exchange from its first block,
 //      so the exchange must be initialised before it starts (cc_song_exchange_init rewrites all
 //      three slots and the reader's index, which would race a running feeder)
-//   7. 60 FPS main loop paced by xsdk_present_begin (vblank), until Back + Start. Two front buffers
+//   7. 60 FPS main loop paced by xsdk_present_begin (vblank), until Back + Start (confirmed). Two front buffers
 //      at swap interval 1: the lowest latency xsdk's presentation offers (a frame is on screen the
 //      vblank after it is drawn), with the whole 16.7 ms for the CPU frame. Input is polled after
 //      present_begin, right before the update that uses it. Back held + RS click shows the perf HUD.
@@ -29,6 +29,8 @@
 #include "core/cc_spsc.h"
 #include "core/cc_thread.h"
 #include "input/controllers.h"
+#include "input/kb_mouse.h"
+#include "net/midi_udp.h"
 #include "net/peer_stream.h"
 #include "storage/storage.h"
 #include "ui/blades.h"
@@ -53,6 +55,10 @@ enum {
 	BEGIN_TIMEOUT_MS = 5000,
 	CLEAR_ARGB = 0xFF101418,
 	STATS_EVERY_FRAMES = 60 * 10,
+	// The peer service and the MIDI socket are retried this often while they failed to start (no
+	// network yet at boot: XAM brings DHCP up after the title starts).
+	NET_RETRY_US = 5000000,
+	MIDI_MAX_PER_FRAME = 64,
 };
 
 // --- Start-up self-checks (logged as PASS/FAIL to game:\coldchromebox360.log) ------------------
@@ -129,8 +135,15 @@ int main(void)
 	cc_check("storage: workers and sample RAM ready", cc_storage_init());
 	const bool peers_up = cc_peer_init(NULL);
 	if (!peers_up)
-		CC_LOGW("main", "peer network unavailable: NETWORK PEERS shows NETWORK OFFLINE");
+		CC_LOGW("main", "peer network %s: NETWORK PEERS shows NETWORK OFFLINE",
+			cc_peer_running() ? "not up yet (retrying)" : "unavailable (retried every 5 s)");
+	// PermaLAN MIDI over UDP: Start / Stop / clock and notes from the LAN (retried like the peers).
+	bool midi_up = cc_midi_udp_init();
+	if (!midi_up)
+		CC_LOGW("main", "MIDI over UDP not open yet (retried every 5 s)");
 	cc_input_init();
+	if (!cc_kb_mouse_init())
+		CC_LOGI("main", "USB keyboard / mouse: not available on this platform (controller only)");
 	cc_theme_init(CC_THEME_LIGHT);
 	// The UI owns the song: cc_blades_init builds the default song and primes the Core 1 exchange
 	// (cc_song_exchange_init) - before the feeder starts reading it.
@@ -147,6 +160,9 @@ int main(void)
 	cc_audio_meter_t meter;
 	memset(&meter, 0, sizeof meter);
 	bool checked_audio = false;
+	uint64_t net_retry_us = cc_time_us() + NET_RETRY_US;
+	static cc_midi_msg_t midi[MIDI_MAX_PER_FRAME];
+	uint32_t wrap_frames = 0;
 	// Frame CPU time (present_begin returned .. present_end returned): the average and worst over each
 	// stats period, and the same per phase (perf_hud.h). Over ~16 ms means missed vblanks.
 	uint64_t cpu_sum_us = 0, cpu_max_us = 0, draw_max_us = 0;
@@ -177,7 +193,17 @@ int main(void)
 		// Storage and peers first: worker results and peer snapshots land before input and drawing.
 		cc_storage_tick();
 		PHASE(CC_PERF_STORAGE);
+		// A peer service that failed hard at boot (not the one retrying by itself) and a MIDI socket
+		// that couldn't open are retried every few seconds; both calls return at once.
+		if (now_us >= net_retry_us) {
+			net_retry_us = now_us + NET_RETRY_US;
+			if (!cc_peer_running() && cc_peer_init(NULL))
+				CC_LOGI("main", "peer network up (retry)");
+			if (!midi_up && (midi_up = cc_midi_udp_init()))
+				CC_LOGI("main", "MIDI over UDP open (retry)");
+		}
 		cc_peer_tick();
+		const uint32_t midi_count = midi_up ? cc_midi_udp_poll(midi, MIDI_MAX_PER_FRAME) : 0;
 		PHASE(CC_PERF_NET);
 		// Input as late as possible before the update that acts on it (the lowest input latency).
 		cc_input_poll();
@@ -187,6 +213,8 @@ int main(void)
 			break;
 		}
 		PHASE(CC_PERF_INPUT);
+		if (midi_up)
+			cc_blades_midi(&ui, midi, midi_count, cc_midi_udp_clock());
 		const bool have_meter = cc_audio_poll_meter(&meter);
 		cc_theme_update(dt);
 		cc_blades_update(&ui, dt, have_meter ? &meter : NULL);
@@ -212,7 +240,9 @@ int main(void)
 		draw_max_us = work_end_us - draw_start_us > draw_max_us ? work_end_us - draw_start_us : draw_max_us;
 		const cc_r_stats_t *frame_stats = cc_r_stats();
 		if (frame_stats->overflows)
-			overflow_frames++; // geometry dropped: the renderer's per-frame vertex cap was hit
+			overflow_frames++; // geometry dropped (a single primitive bigger than a batch)
+		if (frame_stats->wraps)
+			wrap_frames++; // the frame's vertex region filled and was reused after a GPU wait
 		if (cc_perf_hud_visible()) {
 			XsdkPresentStats hs;
 			xsdk_present_stats(&hs);
@@ -257,13 +287,15 @@ int main(void)
 					break;
 				used += (size_t)n;
 			}
-			CC_LOGI("perf", "phases ms avg/max over %u frames: %s", (unsigned)pw.frames, line);
+			CC_LOGI("perf", "phases ms avg/max over %u frames: %s; %u region-wrap frames", (unsigned)pw.frames, line,
+				(unsigned)wrap_frames);
 			last_missed = ps.missed;
 			cpu_sum_us = cpu_max_us = draw_max_us = 0;
 			cpu_frames = 0;
 		}
 	}
 
+	cc_midi_udp_close();
 	cc_peer_shutdown();
 	cc_storage_shutdown();
 	cc_audio_shutdown();

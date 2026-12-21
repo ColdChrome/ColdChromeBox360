@@ -407,6 +407,24 @@ void cc_theory_apply_genre(cc_song_t *song, cc_genre_t genre)
 		song->tracks[t].kit = p->kits[t];
 }
 
+bool cc_theory_set_genre(cc_song_t *song, cc_genre_t genre, bool regenerate)
+{
+	cc_theory_apply_genre(song, genre);
+	if (!regenerate || song->seed_locked)
+		return false;
+	cc_theory_generate_song(song);
+	return true;
+}
+
+cc_genre_t cc_theory_cycle_genre(cc_song_t *song, int32_t dir, bool regenerate)
+{
+	const int32_t n = CC_GENRE_COUNT;
+	const int32_t cur = song->genre < CC_GENRE_COUNT ? (int32_t)song->genre : 0;
+	const cc_genre_t g = (cc_genre_t)(((cur + (dir < 0 ? -1 : 1)) % n + n) % n);
+	(void)cc_theory_set_genre(song, g, regenerate);
+	return g;
+}
+
 // --- Energy gate & fills (real time) ----------------------------------------------------------
 
 static inline uint32_t energy_pm(float energy)

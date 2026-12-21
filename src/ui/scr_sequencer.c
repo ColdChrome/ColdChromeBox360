@@ -151,7 +151,14 @@ void seq_input(cc_ui_t *ui, const cc_pad_state_t *pad)
 	if (cc_pad_pressed(pad, CC_BTN_A)) {
 		ui->a_edit = true;
 		ui->a_moved = false;
+		ui->a_toggled = false;
 		ui->edit_accum = 0.0f;
+		// An empty cell lights on the press itself (no wait for the release); a lit one waits, as
+		// holding it with the stick edits its velocity instead of clearing it.
+		if (ui->cursor_step < CC_STEPS_MAX && !p->steps[ui->cursor_track][ui->cursor_step].velocity) {
+			ui_toggle_step(ui, ui->cursor_track, ui->cursor_step);
+			ui->a_toggled = true;
+		}
 	}
 	if (ui->a_edit && cc_pad_held(pad, CC_BTN_A)) {
 		const float y = pad->ls.y, x = pad->ls.x;
@@ -168,8 +175,9 @@ void seq_input(cc_ui_t *ui, const cc_pad_state_t *pad)
 		ui->a_edit = false;
 		if (ui->a_moved)
 			close_edit(ui);
-		else if (ui->cursor_step < CC_STEPS_MAX)
+		else if (ui->cursor_step < CC_STEPS_MAX && !ui->a_toggled)
 			ui_toggle_step(ui, ui->cursor_track, ui->cursor_step);
+		ui->a_toggled = false;
 	}
 	if (cc_pad_pressed(pad, CC_BTN_X))
 		ui_reroll(ui);
@@ -228,8 +236,15 @@ void scr_sequencer_draw(const cc_ui_t *ui, bool content_only)
 		cc_txt_al(CC_FONT_M13, CELL_X + (float)i * CELL_PITCH + CELL * 0.5f, 211, ui_ink(), CC_ALIGN_CENTER, num);
 	}
 
-	const float cursor_a = ui->cursor_idle < 6.0f ? 1.0f : cc_clamp01(1.0f - (ui->cursor_idle - 6.0f) * 2.0f);
+	// The cell cursor dims after 6 s without editing but never disappears (A must never toggle an
+	// invisible cell); the reference renders (demo state) show none.
+	float cursor_a = ui->cursor_idle < 6.0f ? 1.0f : cc_clamp01(1.0f - (ui->cursor_idle - 6.0f) * 2.0f);
+	if (!ui->demo && cursor_a < 0.45f)
+		cursor_a = 0.45f;
 	static const char *const knob_labels[KNOB_COLUMNS] = { "VOL", "PITCH", "DEC", "CUT" };
+	// While a blade moves or the vault swings, the flash halos (the costliest part of an all-steps
+	// flash) are left out: the pads still flash white.
+	w_step_flash_glow(ui->trans_t >= 1.0f && !(ui->vault_t > 0.0f && ui->vault_t < 1.0f));
 	for (uint32_t tr = 0; tr < CC_TRACKS; tr++) {
 		const float ry = ROW_Y + (float)tr * ROW_PITCH;
 		const bool muted = s->tracks[tr].mute || (ui->live.mute_mask & (1u << tr));
@@ -260,6 +275,8 @@ void scr_sequencer_draw(const cc_ui_t *ui, bool content_only)
 		for (uint32_t k = 0; k < KNOB_COLUMNS; k++)
 			row_knob(KNOB_X + (float)k * KNOB_PITCH, ry + 13.5f, knob_value(s, tr, k), knob_labels[k]);
 	}
+
+	w_step_flash_glow(true);
 
 	// Cursor.
 	if (cursor_a > 0.0f && !ui->demo) {

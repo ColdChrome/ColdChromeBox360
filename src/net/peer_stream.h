@@ -19,10 +19,18 @@
 //               "peerN:" drive, storage_crate); "Save to Local HDD/USB" copies to a .part file and
 //               renames it into place.
 //
-// Threads. Everything with a socket runs on Core 2 (hw thread 4) at CC_PRIORITY_WORKER, blocked in
-// poll() when idle so the kernel's audio callback on that thread is never delayed:
-//   "peernet"    beacon send/receive, the HTTP server, manual-peer polling, library fetches
-//   "peerfetch"  stream read-ahead and save-to-local copies
+// Threads (cc_thread.h has the whole map). Both run at CC_PRIORITY_WORKER, blocked in poll() when
+// idle, and set the per-thread "may block" flag:
+//   "peernet"    hw thread 5: beacon send/receive, the HTTP server, manual-peer polling, library
+//                fetches, and bringing the network up (retried every retry_ms until it works)
+//   "peerfetch"  hw thread 5, beside the "stream" decoder it feeds: stream read-ahead and
+//                save-to-local copies
+//
+// Network start-up: cc_peer_init starts both threads even when the network isn't up yet (no cable,
+// DHCP pending); peernet keeps trying to listen / open the beacon every retry_ms, so peers appear
+// as soon as the network does. cc_peer_view().online says when it's reachable.
+// Privacy: the "Share My Library" master switch defaults OFF, but the beacon is always sent (with a
+// "sharing" flag), so other consoles list this one and can say it isn't sharing.
 // Core 0 (UI) only calls the non-blocking functions marked "Core 0". Core 1 (audio) never calls into
 // this module: remote audio reaches the engine as PCM that a worker decoded into sample RAM, exactly
 // as local audio does. No function here allocates from the heap; all state is fixed arrays.
@@ -52,6 +60,7 @@ enum {
 	CC_PEER_RING_BYTES = 1024 * 1024, // per client stream (~5.4 s of 48 kHz stereo 16-bit WAV)
 	CC_PEER_CHUNK_BYTES = 64 * 1024, // one Range request
 	CC_PEER_LIBRARY_JSON_MAX = 96 * 1024,
+	CC_PEER_RETRY_MS = 3000,         // network bring-up retry while offline
 };
 
 // Beacon "CCBX", protocol version 1.
@@ -98,6 +107,7 @@ typedef struct {
 	uint16_t counts[CC_SHARE_COUNT];  // shared items per category (0 when that share is off)
 	char handle[CC_PEER_HANDLE_MAX];
 	uint32_t instance;       // random per boot: tells two consoles with the same gamertag apart
+	bool sharing;            // the sender's "Share My Library" master switch (flags bit 0)
 } cc_peer_beacon_t;
 
 void cc_peer_beacon_encode(const cc_peer_beacon_t *b, uint8_t out[CC_PEER_BEACON_BYTES]);
@@ -121,11 +131,17 @@ typedef struct {
 	bool beacon;             // send and receive beacons (tests turn it off and use manual peers)
 	const char *settings_path; // share toggles + manual IPs; NULL = "hdd:\ColdChromeBox360\peers.cfg"
 	const char *save_root;     // NULL = "hdd:\ColdChromeBox360\Peers"
+	uint32_t retry_ms;         // 0 = CC_PEER_RETRY_MS: how often to retry while the network is down
 } cc_peer_config_t;
 
 // Core 0, after cc_storage_init (needs the worker pools). Starts "peernet" and "peerfetch".
-// Returns false (and the feature shows "NETWORK OFFLINE") if the network won't start.
+// Returns true if the network is up now. False with cc_peer_running() true: the network isn't up
+// yet and peernet keeps retrying by itself (the UI shows "NETWORK OFFLINE" until
+// cc_peer_view().online). False with cc_peer_running() false: a hard failure (port in use, no
+// threads). Safe to call again: while still retrying it restarts with the new configuration.
 bool cc_peer_init(const cc_peer_config_t *cfg);
+// Test hook: while on, bringing the HTTP server up fails as if the network were down.
+void cc_peer_simulate_offline(bool offline);
 void cc_peer_shutdown(void);
 bool cc_peer_running(void);
 // Core 0, once per frame: picks up a new local catalogue from storage, drains completions. Cheap.
@@ -157,6 +173,7 @@ typedef struct {
 	uint16_t port;
 	uint8_t state;           // cc_peer_state_t
 	bool manual;
+	bool sharing;            // its master share switch: false = "<handle> isn't sharing anything"
 	uint32_t last_seen_ms;   // age
 	uint16_t counts[CC_SHARE_COUNT];
 	uint32_t library_generation;
@@ -165,7 +182,9 @@ typedef struct {
 } cc_peer_info_t;
 
 typedef struct {
-	bool online;             // network up
+	bool online;             // network up and reachable
+	bool retrying;           // service running but the network isn't up yet (retried by itself)
+	bool sharing;            // this console's master share switch (= cc_peer_share_enabled())
 	uint32_t my_ip;
 	char my_ip_text[16];
 	char my_handle[CC_PEER_HANDLE_MAX];

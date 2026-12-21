@@ -1,8 +1,10 @@
 // ColdChromeBox360 - Core 2 background job runner (storage_crate).
 //
 // Everything slow the storage modules do - crawling drives, parsing banks, decoding samples,
-// writing projects and bounces, ripping discs - runs on hardware thread 4 (Core 2) at
-// CC_PRIORITY_WORKER, never on Core 0 (UI) or Core 1 (audio). A worker is a thread with a small
+// writing projects and bounces, ripping discs - runs on Core 2, never on Core 0 (UI) or the DSP
+// thread: "storage" and "ripper" on hw thread 4 at CC_PRIORITY_WORKER, "stream" on hw thread 5 at
+// CC_PRIORITY_STREAM (cc_thread.h has the whole map). Worker threads set the per-thread "may block"
+// flag, so their jobs may use the LAN peer drive. A worker is a thread with a small
 // lock-free job ring that Core 0 alone submits to (SPSC); when the ring is empty the thread
 // blocks on a condition variable instead of spinning, so it costs nothing while idle and never
 // delays the kernel's audio callback that also runs on hw thread 4 (xsdk docs/GUIDE.md, Audio).
@@ -46,7 +48,9 @@ typedef struct {
 	bool started;
 } cc_worker_t;
 
+// On CC_HW_THREAD_WORKER at CC_PRIORITY_WORKER.
 bool cc_worker_start(cc_worker_t *w, const char *name);
+bool cc_worker_start_on(cc_worker_t *w, const char *name, uint32_t hw_thread, int32_t priority);
 // Lets queued jobs finish, then joins.
 void cc_worker_stop(cc_worker_t *w);
 // Core 0 only. False if the queue is full.

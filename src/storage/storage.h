@@ -20,7 +20,7 @@
 #include "file_browser.h"
 
 // Carves sample RAM from CC_ARENA_SAMPLE, starts the "storage", "ripper" and "stream" workers on hw
-// thread 4, loads the crate index cache (a first scan starts if there is none) and probes dvd:.
+// thread 4 ("stream" on hw 5), starts the non-blocking log ring (cc_log_start), loads the crate index cache (a first scan starts if there is none) and probes dvd:.
 bool cc_storage_init(void);
 // Same with an explicit sample arena (tests).
 bool cc_storage_init_with(cc_arena_t *sample_arena);
@@ -30,10 +30,19 @@ void cc_storage_shutdown(void);
 // the movie scrub monitor, and rebuilds the UI strings.
 void cc_storage_tick(void);
 
-// UI data.
+// UI data. cc_storage_tick rebuilds the bound cc_ui_data_t only when something it shows changed
+// (index / listing / bank / lab / disc / rip state / scroll; scan and rip progress at most 10 Hz).
+// The provider just returns the last build: it never ticks.
 void cc_storage_ui_fill(cc_ui_data_t *d);
 const cc_ui_data_t *cc_storage_ui_provider(void);
 void cc_storage_ui_bind(void);
+// Forces a rebuild at the next tick (after editing something storage can't see change, e.g. the
+// scan config from a File Browser screen).
+void cc_storage_ui_invalidate(void);
+// Rebuilds so far (tests).
+uint32_t cc_storage_ui_refresh_count(void);
+// A finished rip (CC_RIP_DONE, or a cancelled one that copied files) queues a rescan by itself so
+// the new rip appears in the Crate Digger / Media Vault. Empty-state text: cc_browser_scanned_summary.
 
 // Crate Digger "BROWSE GAMES" list: all titles (X360 / GOD / OG Xbox), sorted. The UI's games[]
 // shows a window of CC_UI_MAX_GAMES of them starting at the scroll offset.

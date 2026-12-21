@@ -7,6 +7,7 @@
 static uint32_t worker_main(void *context)
 {
 	cc_worker_t *w = (cc_worker_t *)context;
+	cc_thread_set_may_block(true); // jobs may read the LAN peer drive (vfs.h)
 	for (;;) {
 		cc_job_t job;
 		if (cc_spsc_pop(&w->ring, &job)) {
@@ -29,6 +30,11 @@ static uint32_t worker_main(void *context)
 
 bool cc_worker_start(cc_worker_t *w, const char *name)
 {
+	return cc_worker_start_on(w, name, CC_HW_THREAD_WORKER, CC_PRIORITY_WORKER);
+}
+
+bool cc_worker_start_on(cc_worker_t *w, const char *name, uint32_t hw_thread, int32_t priority)
+{
 	if (w->started)
 		return true;
 	memset(w, 0, sizeof *w);
@@ -37,8 +43,7 @@ bool cc_worker_start(cc_worker_t *w, const char *name)
 		return false;
 	pthread_mutex_init(&w->mutex, NULL);
 	pthread_cond_init(&w->wake, NULL);
-	if (!cc_thread_start(&w->thread, name, worker_main, w, CC_HW_THREAD_WORKER, CC_PRIORITY_WORKER,
-			CC_WORKER_STACK)) {
+	if (!cc_thread_start(&w->thread, name, worker_main, w, hw_thread, priority, CC_WORKER_STACK)) {
 		CC_LOGE("worker", "%s: could not start", name);
 		return false;
 	}

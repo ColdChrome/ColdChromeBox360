@@ -731,16 +731,22 @@ static void test_int_vault_and_exit(void)
 	EXPECT(!g_ui.vault_open);
 	cc_blades_update(&g_ui, 2.0f, NULL);
 	EXPECT(g_ui.vault_t == 0.0f);
-	// Back + Start (either order) exits; the chord opens neither overlay on release.
+	// Back + Start (either order) asks to exit, A confirms; the chord opens neither overlay on release.
 	EXPECT(!poll(CC_BTN_BACK));
-	EXPECT(poll(CC_BTN_BACK | CC_BTN_START));
+	EXPECT(!poll(CC_BTN_BACK | CC_BTN_START));
+	EXPECT(g_ui.quit_open);
 	poll(CC_BTN_START);
 	poll(0);
 	EXPECT(!g_ui.qm_open && !g_ui.vault_open);
+	EXPECT(poll(CC_BTN_A));
+	g_ui.quit_open = false;
 	EXPECT(!poll(CC_BTN_START));
-	EXPECT(poll(CC_BTN_START | CC_BTN_BACK));
+	EXPECT(!poll(CC_BTN_START | CC_BTN_BACK));
+	EXPECT(g_ui.quit_open);
 	poll(0);
 	EXPECT(!g_ui.qm_open && !g_ui.vault_open);
+	EXPECT(poll(CC_BTN_A));
+	g_ui.quit_open = false;
 }
 
 

@@ -1236,6 +1236,173 @@ static void test_history(void)
 	EXPECT(cc_history_count() == 0 && cc_history_redo_count() == 0);
 }
 
+
+// --- Song editing API (song.h): every setter the UI uses, checked against what the clock plays -----
+static uint32_t kicks_at(const rec_t *rec, uint32_t n, uint64_t *first, uint64_t *second)
+{
+	uint32_t k = 0;
+	for (uint32_t i = 0; i < n; i++)
+		if (rec[i].e.track == CC_TRACK_KICK) {
+			if (k == 0 && first)
+				*first = rec[i].at;
+			if (k == 1 && second)
+				*second = rec[i].at;
+			k++;
+		}
+	return k;
+}
+
+static void test_song_edit_api(void)
+{
+	uint64_t clock, a = 0, b = 0;
+	uint32_t n;
+	// BPM: clamped, rounded, and the clock follows it.
+	song_blank(&g_song, 120.0f);
+	EXPECT(cc_song_set_bpm(&g_song, 1000.0f) == 300.0f && cc_song_set_bpm(&g_song, 10.0f) == 40.0f);
+	EXPECT(cc_song_set_bpm(&g_song, NAN) == 40.0f);
+	EXPECT(fabsf(cc_song_set_bpm(&g_song, 127.04f) - 127.0f) < 1e-4f);
+	EXPECT(fabsf(cc_song_nudge_bpm(&g_song, 13.0f) - 140.0f) < 1e-4f);
+	set_step(&g_song, 0, CC_TRACK_KICK, 0, 100, 0, 0, 0);
+	set_step(&g_song, 0, CC_TRACK_KICK, 4, 100, 0, 0, 0);
+	cc_sequencer_init(&g_seq, 48000);
+	cc_sequencer_play(&g_seq, CC_PLAY_PATTERN, 0);
+	clock = 0;
+	n = run(&g_seq, &g_song, 48000, 256, g_rec, REC_MAX, &clock, NULL);
+	EXPECT(kicks_at(g_rec, n, &a, &b) >= 2 && a == 0 && b == cc_seq_tick_to_sample(4 * 240ull, 140.0f, 48000));
+
+	// Swing: a preset moves the odd 16ths late; LINEAR leaves them on the grid; CUSTOM keeps its amount.
+	cc_song_set_swing(&g_song, CC_SWING_LINEAR, -1.0f);
+	EXPECT(cc_swing_offset_ticks(&g_song, CC_TRACK_CHAT, 1, 0) == 0);
+	cc_song_set_swing(&g_song, CC_SWING_MPC_66, -1.0f);
+	EXPECT(g_song.swing_profile == CC_SWING_MPC_66 && cc_swing_offset_ticks(&g_song, CC_TRACK_CHAT, 1, 0) > 0);
+	cc_song_set_swing(&g_song, CC_SWING_MPC_CUSTOM, 0.9f);
+	EXPECT(fabsf(g_song.swing_amount - 0.75f) < 1e-6f);
+	cc_song_set_swing(&g_song, CC_SWING_PUSHED, -1.0f);
+	EXPECT(g_song.swing_amount >= 0.40f && g_song.swing_amount <= 0.50f &&
+		cc_swing_offset_ticks(&g_song, CC_TRACK_CHAT, 1, 0) < 0);
+	cc_song_set_swing(&g_song, (cc_swing_profile_t)99, 0.6f);
+	EXPECT(g_song.swing_profile == CC_SWING_PUSHED);
+	EXPECT(cc_song_cycle_swing(&g_song, 1) == CC_SWING_LINEAR && cc_song_cycle_swing(&g_song, -1) == CC_SWING_PUSHED);
+	// Swing reaches the events: a hat on step 1 plays later under MPC 66%.
+	song_blank(&g_song, 120.0f);
+	set_step(&g_song, 0, CC_TRACK_CHAT, 1, 100, 0, 0, 0);
+	uint64_t straight = 0, swung = 0;
+	for (int pass = 0; pass < 2; pass++) {
+		cc_song_set_swing(&g_song, pass ? CC_SWING_MPC_66 : CC_SWING_LINEAR, -1.0f);
+		cc_sequencer_init(&g_seq, 48000);
+		cc_sequencer_play(&g_seq, CC_PLAY_PATTERN, 0);
+		clock = 0;
+		n = run(&g_seq, &g_song, 24000, 256, g_rec, REC_MAX, &clock, NULL);
+		for (uint32_t i = 0; i < n; i++)
+			if (g_rec[i].e.track == CC_TRACK_CHAT)
+				*(pass ? &swung : &straight) = g_rec[i].at;
+	}
+	EXPECT(straight == cc_seq_tick_to_sample(240, 120.0f, 48000) && swung > straight);
+
+	// Energy: clamped; more energy, more drum hits.
+	cc_song_init_default(&g_song);
+	g_song.seed = 0xC0FFEE;
+	EXPECT(!cc_theory_set_genre(&g_song, CC_GENRE_FRENCH_HOUSE, false));
+	cc_theory_generate_song(&g_song);
+	EXPECT(cc_song_select_pattern(&g_song, 16) && g_song.current_pattern == 16 && !cc_song_select_pattern(&g_song, 32));
+	EXPECT(cc_song_set_energy(&g_song, 2.0f) == 1.0f && cc_song_set_energy(&g_song, -1.0f) == 0.0f);
+	EXPECT(cc_song_set_energy(&g_song, NAN) == 0.0f);
+	const uint32_t lo = drum_events(&g_song, cc_song_set_energy(&g_song, 0.1f), 8);
+	const uint32_t hi = drum_events(&g_song, cc_song_set_energy(&g_song, 1.0f), 8);
+	EXPECT(lo < hi);
+
+	// Genre: profile applied (BPM inside its range); regenerate rewrites the patterns unless locked.
+	static cc_pattern_t before;
+	before = g_song.patterns[16];
+	EXPECT(cc_theory_set_genre(&g_song, CC_GENRE_TRAP, true));
+	const cc_genre_profile_t *tp = cc_theory_genre_profile(CC_GENRE_TRAP);
+	EXPECT(g_song.genre == CC_GENRE_TRAP && g_song.bpm >= tp->bpm_min && g_song.bpm <= tp->bpm_max);
+	EXPECT(memcmp(&before, &g_song.patterns[16], sizeof before) != 0);
+	cc_song_set_seed_lock(&g_song, true);
+	before = g_song.patterns[16];
+	const uint64_t seed = g_song.seed;
+	EXPECT(!cc_theory_set_genre(&g_song, CC_GENRE_LOFI_HIPHOP, true) && g_song.genre == CC_GENRE_LOFI_HIPHOP);
+	EXPECT(memcmp(&before, &g_song.patterns[16], sizeof before) == 0);
+	cc_theory_reroll(&g_song, 1234);
+	EXPECT(g_song.seed == seed && memcmp(&before, &g_song.patterns[16], sizeof before) == 0);
+	cc_song_set_seed_lock(&g_song, false);
+	cc_theory_reroll(&g_song, 1234);
+	EXPECT(g_song.seed != seed);
+	EXPECT(cc_theory_cycle_genre(&g_song, 1, false) == CC_GENRE_MINIMAL_HOUSE);
+	EXPECT(cc_theory_cycle_genre(&g_song, -1, false) == CC_GENRE_LOFI_HIPHOP);
+
+	// 64-step patterns: a kick on step 63 plays once the pattern is 4 pages long.
+	song_blank(&g_song, 120.0f);
+	set_step(&g_song, 2, CC_TRACK_KICK, 63, 100, 0, 0, 0);
+	EXPECT(cc_song_select_pattern(&g_song, 2));
+	EXPECT(cc_song_set_pattern_length(&g_song, 2, 64) == 64 && cc_song_set_pattern_length(&g_song, 40, 64) == 0);
+	EXPECT(cc_song_step_pattern_pages(&g_song, 2, 1) == 64 && cc_song_step_pattern_pages(&g_song, 2, -1) == 48);
+	EXPECT(cc_song_step_pattern_pages(&g_song, 2, 1) == 64);
+	for (int pass = 0; pass < 2; pass++) {
+		cc_sequencer_init(&g_seq, 48000);
+		cc_sequencer_play(&g_seq, CC_PLAY_PATTERN, 2);
+		clock = 0;
+		n = run(&g_seq, &g_song, 48000 * 8, 256, g_rec, REC_MAX, &clock, NULL); // 4 bars at 120
+		const uint32_t k = kicks_at(g_rec, n, &a, NULL);
+		if (pass == 0)
+			EXPECT(k == 1 && a == cc_seq_tick_to_sample(63 * 240ull, 120.0f, 48000));
+		else
+			EXPECT(k == 0);
+		cc_song_set_pattern_length(&g_song, 2, 33); // rounds up to 48: step 63 is past the end
+		EXPECT(cc_pattern_length(&g_song.patterns[2]) == 48 || pass == 1);
+	}
+
+	// Pattern switching while playing: lands on the next bar line.
+	song_blank(&g_song, 120.0f);
+	set_step(&g_song, 5, CC_TRACK_SNARE, 0, 100, 0, 0, 0);
+	cc_sequencer_init(&g_seq, 48000);
+	cc_sequencer_play(&g_seq, CC_PLAY_PATTERN, 0);
+	clock = 0;
+	run(&g_seq, &g_song, 24000, 256, g_rec, REC_MAX, &clock, NULL);
+	EXPECT(cc_song_select_pattern(&g_song, 5));
+	n = run(&g_seq, &g_song, 96000, 256, g_rec, REC_MAX, &clock, NULL);
+	EXPECT(count_track(g_rec, n, CC_TRACK_SNARE) >= 1 && g_seq.pos.pattern == 5);
+
+	// Arranger: block mutes silence that track only while the block plays; insert / delete.
+	song_blank(&g_song, 120.0f);
+	g_song.chain_length = 0;
+	EXPECT(cc_song_block_insert(&g_song, 0, 0, 1) && cc_song_block_insert(&g_song, 1, 0, 1) && g_song.chain_length == 2);
+	EXPECT(!cc_song_block_insert(&g_song, 5, 0, 1) && !cc_song_block_insert(&g_song, 0, 99, 1));
+	set_step(&g_song, 0, CC_TRACK_KICK, 0, 100, 0, 0, 0);
+	set_step(&g_song, 0, CC_TRACK_SNARE, 4, 100, 0, 0, 0);
+	EXPECT(cc_song_block_toggle_mute(&g_song, 1, CC_TRACK_KICK) && cc_song_block_muted(&g_song, 1, CC_TRACK_KICK));
+	EXPECT(!cc_song_block_muted(&g_song, 0, CC_TRACK_KICK) && !cc_song_block_set_mute(&g_song, 2, 0, true));
+	cc_sequencer_init(&g_seq, 48000);
+	cc_sequencer_play(&g_seq, CC_PLAY_SONG, 0);
+	clock = 0;
+	n = run(&g_seq, &g_song, 48000 * 4 - 1, 256, g_rec, REC_MAX, &clock, NULL); // 2 bars: block 0, block 1
+	EXPECT(count_track(g_rec, n, CC_TRACK_KICK) == 1 && count_track(g_rec, n, CC_TRACK_SNARE) == 2);
+	EXPECT(cc_song_block_toggle_mute(&g_song, 1, CC_TRACK_KICK) && !cc_song_block_muted(&g_song, 1, CC_TRACK_KICK));
+	EXPECT(cc_song_block_set_energy(&g_song, 0, 0.2f, 3.0f) && g_song.chain[0].energy_end == 1.0f);
+	EXPECT(cc_song_block_set_filter(&g_song, 1, -1.0f, 0.5f) && g_song.chain[1].filter_start == 0.0f);
+	EXPECT(cc_song_block_set_bars(&g_song, 1, 40) && g_song.chain[1].bars == 16);
+	EXPECT(cc_song_block_set_pattern(&g_song, 1, 17) && g_song.chain[1].pattern == 17);
+	EXPECT(cc_song_block_delete(&g_song, 0) && g_song.chain_length == 1 && g_song.chain[0].pattern == 17);
+	EXPECT(!cc_song_block_delete(&g_song, 1));
+
+	// Vibe FX and master macros (the engine's reaction is checked in test_dsp_audio).
+	cc_song_set_master_vibe(&g_song, CC_VIBE_LOFI_TAPE);
+	cc_song_set_master_vibe(&g_song, (cc_vibe_t)9);
+	EXPECT(g_song.master_vibe == CC_VIBE_LOFI_TAPE);
+	EXPECT(cc_song_cycle_master_vibe(&g_song, -1) == CC_VIBE_NONE && cc_song_cycle_master_vibe(&g_song, -1) == CC_VIBE_WARM_FRENCH);
+	EXPECT(cc_song_set_insert_vibe(&g_song, 3, CC_VIBE_COLD_STERILE) && g_song.tracks[3].insert_vibe == CC_VIBE_COLD_STERILE);
+	EXPECT(!cc_song_set_insert_vibe(&g_song, 8, CC_VIBE_COLD_STERILE));
+	EXPECT(cc_song_cycle_insert_vibe(&g_song, 3, 1) == CC_VIBE_WARM_FRENCH);
+	EXPECT(!strcmp(cc_vibe_display_name(CC_VIBE_NONE), "OFF"));
+	EXPECT(cc_song_set_master_param(&g_song, CC_MASTER_VOLUME, 2.0f) == 1.5f);
+	EXPECT(cc_song_set_master_param(&g_song, CC_MASTER_DELAY_MIX, 0.3f) == 0.3f && g_song.delay_mix == 0.3f);
+	EXPECT(cc_song_set_master_param(&g_song, CC_MASTER_FILTER, -2.0f) == 0.0f && g_song.master_filter == 0.0f);
+	EXPECT(cc_song_master_param(&g_song, CC_MASTER_SIDECHAIN) == g_song.sidechain_pump);
+	EXPECT(cc_song_set_master_param(&g_song, CC_MASTER_PARAM_COUNT, 1.0f) == 0.0f);
+	EXPECT(cc_song_set_track_volume(&g_song, 2, 9.0f) && g_song.tracks[2].volume == 1.5f);
+	EXPECT(cc_song_set_track_pan(&g_song, 2, -0.25f) && g_song.tracks[2].pan == -0.25f && !cc_song_set_track_pan(&g_song, 9, 0));
+}
+
 static void test_pattern_helpers(void)
 {
 	cc_pattern_t p;
@@ -1282,4 +1449,5 @@ void test_suite_seq_theory(void)
 	RUN(test_realtime_no_heap);
 	RUN(test_history);
 	RUN(test_pattern_helpers);
+	RUN(test_song_edit_api);
 }

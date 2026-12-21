@@ -32,6 +32,7 @@
 
 #include "../audio/audio_thread.h"
 #include "../input/controllers.h"
+#include "../net/midi_udp.h"
 #include "../sequencer/clock.h"
 #include "../sequencer/pattern.h"
 #include "../sequencer/song.h"
@@ -100,6 +101,16 @@ typedef enum {
 	CC_QM_QUICK_SAVE,
 	CC_QM_RESET_TRACK,
 	CC_QM_PANIC,
+	// SONG SETTINGS (D-pad left / right or A change the value; each change is one undoable command)
+	CC_QM_TEMPO,          // BPM, 1 a step (LT / RT: 10)
+	CC_QM_SWING,          // swing profile
+	CC_QM_GENRE,          // genre profile (cc_theory_apply_genre: BPM, swing, kits, vibe, scale)
+	CC_QM_ENERGY,         // 0..100 %, 5 a step
+	CC_QM_SEED_LOCK,      // Reroll keeps the seed while locked
+	CC_QM_PATTERN,        // the pattern the Sequencer edits and pattern mode plays (A1..B16)
+	CC_QM_LENGTH,         // its length: 16 / 32 / 48 / 64 steps
+	CC_QM_VIBE,           // master Vibe FX
+	CC_QM_INSERT_VIBE,    // the cursor track's insert Vibe FX
 	CC_QM_THEME,
 	CC_QM_SHARE,          // "Share My Library on LAN [ON/OFF]" (peer_stream.h master switch)
 	CC_QM_SHARE_MUSIC,    // per-category share toggles, in cc_share_cat_t order
@@ -172,9 +183,11 @@ typedef struct {
 	uint32_t active_voices;
 	float beat_pulse;     // 1 on every beat, decays
 	bool test_tone;
-	// Status line (Quick Save etc.)
-	char status[64];
+	// Status toast (every action's result): text, seconds left, and its whole duration.
+	char status[160];
 	float status_t;
+	float status_dur;
+	uint32_t status_seq;  // bumped on every new message (the toast restarts its entrance)
 	float time;
 	// Input bookkeeping
 	float cursor_idle;    // seconds since the last D-pad / A use (the cell cursor fades out)
@@ -213,6 +226,30 @@ typedef struct {
 	// edits and macros move by time, not by frame, so a late frame never slows them.
 	float frame_dt;
 	bool perf_hud_toggled;    // Back held + RS click this poll (main.c toggles the perf HUD)
+	// D-pad auto-repeat by time (not by polls): seconds each direction has been held, and the time of
+	// its next repeat pulse. Every screen sees the result in pad->repeat.
+	float nav_held[4], nav_next[4];
+	// Back + Start: "Exit ColdChromeBox360?" (A exit, X save then exit, B cancel).
+	bool quit_open;
+	bool quit_after_save;
+	// Quick Menu SONG SETTINGS: a held D-pad change is one history command until released.
+	bool qm_edit;
+	// Crate Digger slicer waveform: 0 the whole sample, 1 the region (LT / RT).
+	uint32_t crate_zoom;
+	// Song Player Chop Lab: next Chop & Slice mode (0 transients, 1 16th grid), the stretch target
+	// (LT / RT) and the seconds until it is rendered (debounced while the trigger is tapped).
+	uint32_t chop_mode;
+	float stretch_bpm;
+	float stretch_due;
+	// Arranger mutes row: the track whose mute A toggles in the selected block.
+	uint32_t arr_track;
+	// Sequencer: A lit an empty cell on its press (the release then doesn't toggle it back).
+	bool a_toggled;
+	// Producers hub: what to do once a LAN project opened from it has loaded (1 play, 2 reroll).
+	uint8_t hub_after_load;
+	// Song Player: X held (a hold rips the entire disc, a tap the selected entry).
+	float song_x_held;
+	bool song_x_fired;
 } cc_ui_t;
 
 void cc_blades_init(cc_ui_t *ui);
@@ -233,5 +270,10 @@ void cc_blades_demo_state(cc_ui_t *ui);
 bool cc_blades_io_wait(cc_ui_t *ui, uint32_t timeout_ms);
 // Quick Save (.x360g): cc_project_quick_save (storage). Returns success; path_out gets the path.
 bool cc_ui_quick_save(const cc_song_t *song, char *path_out, uint32_t path_size);
+// PermaLAN MIDI over UDP (net/midi_udp.h), once a frame from main.c: Start / Continue / Stop drive
+// the transport, a running clock sets the tempo, note-ons play on the cursor's track.
+void cc_blades_midi(cc_ui_t *ui, const cc_midi_msg_t *msgs, uint32_t count, const cc_midi_clock_t *clock);
+// Shows a message in the status toast (the same as every in-UI action's result).
+void cc_blades_status(cc_ui_t *ui, const char *text);
 
 #endif

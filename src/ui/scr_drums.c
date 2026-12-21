@@ -71,20 +71,34 @@ void drums_input(cc_ui_t *ui, const cc_pad_state_t *pad)
 	}
 	if (cc_pad_pressed(pad, CC_BTN_X))
 		cc_audio_audition((uint8_t)ui->drum_voice, cc_track_info[ui->drum_voice].root_note, 112);
-	if (cc_pad_pressed(pad, CC_BTN_Y) && ui->drum_voice < 5) {
-		// Swap 808 <-> 909 (HYBRID / SYNTH / USER kits flip to 808).
-		begin_param_edit(ui, ui->drum_voice, "Swap Kit");
-		tr->kit = tr->kit == CC_KIT_808 ? CC_KIT_909 : CC_KIT_808;
-		end_param_edit(ui);
+	char msg[96];
+	if (cc_pad_pressed(pad, CC_BTN_Y)) {
+		if (ui->drum_voice < 5) {
+			// Y cycles the five kits: 808 > 909 > HYBRID > SYNTH > USER WAV.
+			begin_param_edit(ui, ui->drum_voice, "Swap Kit");
+			tr->kit = (uint8_t)((tr->kit + 1) % CC_KIT_COUNT);
+			end_param_edit(ui);
+			if (tr->kit == CC_KIT_USER_WAV)
+				snprintf(msg, sizeof msg, "%s: USER WAV kit (assign a slice from the Crate Digger, X)", cc_track_info[ui->drum_voice].label);
+			else
+				snprintf(msg, sizeof msg, "%s: %s kit", cc_track_info[ui->drum_voice].label, cc_kit_name((cc_kit_t)tr->kit));
+		} else {
+			snprintf(msg, sizeof msg, "%s is a synth: kits are for drum tracks 01-05 (LS: Synth Rack)", cc_track_info[ui->drum_voice].label);
+		}
+		ui_set_status(ui, msg);
 	}
-	// Triggers: LT mutes, RT solos the selected voice (the legend's "Solo / Mute Track").
+	// Triggers, in the legend's order "Solo / Mute Track": LT solos, RT mutes the selected voice.
 	if (cc_pad_pressed(pad, CC_BTN_LT) || cc_pad_pressed(pad, CC_BTN_RT)) {
-		begin_param_edit(ui, ui->drum_voice, cc_pad_pressed(pad, CC_BTN_LT) ? "Mute" : "Solo");
-		if (cc_pad_pressed(pad, CC_BTN_LT))
-			tr->mute = !tr->mute;
-		else
+		const bool solo = cc_pad_pressed(pad, CC_BTN_LT);
+		begin_param_edit(ui, ui->drum_voice, solo ? "Solo" : "Mute");
+		if (solo)
 			tr->solo = !tr->solo;
+		else
+			tr->mute = !tr->mute;
 		end_param_edit(ui);
+		snprintf(msg, sizeof msg, "%s %s %s", cc_track_info[ui->drum_voice].label, solo ? "Solo" : "Mute",
+			(solo ? tr->solo : tr->mute) ? "ON" : "OFF");
+		ui_set_status(ui, msg);
 	}
 }
 

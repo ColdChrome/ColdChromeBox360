@@ -20,6 +20,7 @@
 
 #include "../core/cc_log.h"
 #include "../sequencer/history.h"
+#include "../sequencer/theory.h"
 #include "../storage/disc_ripper.h"
 #include "ui_internal.h"
 
@@ -94,7 +95,7 @@ static void quick_save_done(cc_ui_t *ui)
 	ui_set_status(ui, msg);
 }
 
-static void quick_save_start(cc_ui_t *ui)
+void ui_quick_save(cc_ui_t *ui)
 {
 	if (ui_io_busy()) {
 		ui_set_status(ui, "Busy - a save or load is still running");
@@ -105,8 +106,177 @@ static void quick_save_start(cc_ui_t *ui)
 	ui_io_start(ui, quick_save_run, quick_save_done);
 }
 
+// --- SONG SETTINGS rows -------------------------------------------------------------------------------
+
+static const char *const k_vibe_name[CC_VIBE_COUNT] = { "OFF", "LO-FI TAPE", "COLD STERILE", "WARM FRENCH" };
+
+static bool is_setting(uint32_t row)
+{
+	return row >= CC_QM_TEMPO && row <= CC_QM_INSERT_VIBE;
+}
+
+static const char *setting_name(uint32_t row)
+{
+	switch (row) {
+	case CC_QM_TEMPO:
+		return "Tempo";
+	case CC_QM_SWING:
+		return "Swing";
+	case CC_QM_GENRE:
+		return "Genre";
+	case CC_QM_ENERGY:
+		return "Energy";
+	case CC_QM_SEED_LOCK:
+		return "Seed Lock";
+	case CC_QM_PATTERN:
+		return "Edit Pattern";
+	case CC_QM_LENGTH:
+		return "Pattern Length";
+	case CC_QM_VIBE:
+		return "Master Vibe FX";
+	default:
+		return "Track Vibe FX";
+	}
+}
+
+static void setting_value(const cc_ui_t *ui, uint32_t row, char *out, size_t n)
+{
+	const cc_song_t *s = &ui->song;
+	switch (row) {
+	case CC_QM_TEMPO:
+		snprintf(out, n, "%.1f BPM", (double)s->bpm);
+		break;
+	case CC_QM_SWING:
+		snprintf(out, n, "%s", cc_swing_name((cc_swing_profile_t)s->swing_profile));
+		break;
+	case CC_QM_GENRE:
+		snprintf(out, n, "%s", cc_genre_name((cc_genre_t)s->genre));
+		break;
+	case CC_QM_ENERGY:
+		snprintf(out, n, "%d%%", (int)(s->energy * 100.0f + 0.5f));
+		break;
+	case CC_QM_SEED_LOCK:
+		snprintf(out, n, "%s", s->seed_locked ? "ON" : "OFF");
+		break;
+	case CC_QM_PATTERN: {
+		char slot[4];
+		cc_song_slot_name(s->current_pattern, slot);
+		snprintf(out, n, "%s", slot);
+		break;
+	}
+	case CC_QM_LENGTH:
+		snprintf(out, n, "%u STEPS",
+			(unsigned)cc_pattern_length(&s->patterns[s->current_pattern % CC_PATTERN_SLOTS]));
+		break;
+	case CC_QM_VIBE:
+		snprintf(out, n, "%s", k_vibe_name[s->master_vibe % CC_VIBE_COUNT]);
+		break;
+	default:
+		snprintf(out, n, "%.2s %s", cc_track_info[ui->cursor_track % CC_TRACKS].label,
+			k_vibe_name[s->tracks[ui->cursor_track % CC_TRACKS].insert_vibe % CC_VIBE_COUNT]);
+		break;
+	}
+}
+
+// Commits the open SONG SETTINGS command (one per held change).
+void qm_end_edit(cc_ui_t *ui)
+{
+	if (!ui->qm_edit)
+		return;
+	cc_history_commit(&ui->song);
+	ui->qm_edit = false;
+	ui_publish(ui);
+}
+
+static int wrap_step(int v, int d, int n)
+{
+	return ((v + d) % n + n) % n;
+}
+
+// One change of a SONG SETTINGS row by dir (+-1; big: LT / RT's larger step). The first change of a
+// hold opens one history command, released D-pad / trigger commits it (qm_end_edit).
+static void setting_adjust(cc_ui_t *ui, uint32_t row, int dir, bool big)
+{
+	cc_song_t *s = &ui->song;
+	if (row == CC_QM_PATTERN) {
+		// Not a song edit: which pattern the Sequencer shows and pattern mode loops.
+		qm_end_edit(ui);
+		s->current_pattern = (uint8_t)wrap_step(s->current_pattern, dir * (big ? 4 : 1), CC_PATTERN_SLOTS);
+		ui->seq_page = 0;
+		ui->cursor_step %= CC_STEPS_PER_PAGE;
+		ui_publish(ui);
+		return;
+	}
+	if (!ui->qm_edit) {
+		cc_cmd_info_t info;
+		memset(&info, 0, sizeof info);
+		info.kind = row == CC_QM_GENRE ? CC_CMD_SONG
+			: row == CC_QM_LENGTH      ? CC_CMD_PATTERN
+			: row == CC_QM_INSERT_VIBE ? CC_CMD_TRACK_PARAMS
+						   : CC_CMD_SONG_SETTINGS;
+		info.slot = s->current_pattern;
+		info.track = (uint8_t)(ui->cursor_track % CC_TRACKS);
+		snprintf(info.label, sizeof info.label, "%s Change", setting_name(row));
+		cc_history_begin(s, &info);
+		ui->qm_edit = true;
+	}
+	switch (row) {
+	case CC_QM_TEMPO: {
+		float bpm = (float)(int)(s->bpm + 0.5f) + (float)dir * (big ? 10.0f : 1.0f);
+		s->bpm = bpm < 40.0f ? 40.0f : bpm > 300.0f ? 300.0f : bpm;
+		break;
+	}
+	case CC_QM_SWING:
+		s->swing_profile = (uint8_t)wrap_step(s->swing_profile, dir, CC_SWING_COUNT);
+		break;
+	case CC_QM_GENRE:
+		cc_theory_apply_genre(s, (cc_genre_t)wrap_step(s->genre, dir, CC_GENRE_COUNT));
+		break;
+	case CC_QM_ENERGY:
+		s->energy = cc_clamp01((float)(int)(s->energy * 20.0f + 0.5f) / 20.0f + (float)dir * (big ? 0.25f : 0.05f));
+		break;
+	case CC_QM_SEED_LOCK:
+		s->seed_locked = !s->seed_locked;
+		break;
+	case CC_QM_LENGTH: {
+		cc_pattern_t *p = &s->patterns[s->current_pattern % CC_PATTERN_SLOTS];
+		const int len = (int)cc_pattern_length(p) + dir * CC_STEPS_PER_PAGE;
+		cc_pattern_set_length(p, (uint32_t)(len < CC_STEPS_PER_PAGE ? CC_STEPS_MAX : len > CC_STEPS_MAX ? CC_STEPS_PER_PAGE : len));
+		ui->seq_page = 0;
+		ui->cursor_step %= CC_STEPS_PER_PAGE;
+		break;
+	}
+	case CC_QM_VIBE:
+		s->master_vibe = (uint8_t)wrap_step(s->master_vibe, dir, CC_VIBE_COUNT);
+		break;
+	default: {
+		cc_track_t *t = &s->tracks[ui->cursor_track % CC_TRACKS];
+		t->insert_vibe = (uint8_t)wrap_step(t->insert_vibe, dir, CC_VIBE_COUNT);
+		break;
+	}
+	}
+	ui_publish(ui);
+	char val[48], msg[96];
+	setting_value(ui, row, val, sizeof val);
+	snprintf(msg, sizeof msg, "%s: %s", setting_name(row), val);
+	ui_set_status(ui, msg);
+	// Toggles and genre changes are single steps: commit now.
+	if (row == CC_QM_SEED_LOCK || row == CC_QM_GENRE)
+		qm_end_edit(ui);
+}
+
 static const char *row_label(const cc_ui_t *ui, uint32_t row, char *buf, size_t n, bool light)
 {
+	if (is_setting(row)) {
+		char val[48];
+		setting_value(ui, row, val, sizeof val);
+		// The selected setting shows that the D-pad changes it.
+		if (row == ui->qm_sel % QM_ROWS)
+			snprintf(buf, n, "%s: < %.30s >", setting_name(row), val);
+		else
+			snprintf(buf, n, "%s: %.30s", setting_name(row), val);
+		return buf;
+	}
 	switch (row) {
 	case CC_QM_UNDO: {
 		const cc_cmd_info_t *top = cc_history_peek(0);
@@ -165,8 +335,10 @@ static bool row_enabled(uint32_t row)
 static cc_icon_t row_icon(uint32_t row)
 {
 	static const cc_icon_t k[QM_ROWS] = { CC_ICON_UNDO, CC_ICON_REDO, CC_ICON_COPY, CC_ICON_SAVE, CC_ICON_RESET,
-		CC_ICON_DOT, CC_ICON_GEAR, CC_ICON_GLOBE, CC_ICON_NOTE, CC_ICON_DISC, CC_ICON_WAVE, CC_ICON_FILE, CC_ICON_PEOPLE,
-		CC_ICON_SIGNAL };
+		CC_ICON_DOT, CC_ICON_CALENDAR, CC_ICON_GRID, CC_ICON_LIST, CC_ICON_SIGNAL, CC_ICON_GEAR, CC_ICON_GRID,
+		CC_ICON_GRID, CC_ICON_WAVE, CC_ICON_WAVE, CC_ICON_GEAR, CC_ICON_GLOBE, CC_ICON_NOTE, CC_ICON_DISC,
+		CC_ICON_WAVE, CC_ICON_FILE, CC_ICON_PEOPLE, CC_ICON_SIGNAL };
+	_Static_assert(sizeof k / sizeof k[0] == QM_ROWS, "one icon per Quick Menu row");
 	return k[row % QM_ROWS];
 }
 
@@ -200,6 +372,11 @@ static void qm_peer_sub(uint32_t row, char *sub, size_t n)
 
 static void execute(cc_ui_t *ui, uint32_t row)
 {
+	if (is_setting(row)) {
+		setting_adjust(ui, row, +1, false);
+		qm_end_edit(ui);
+		return;
+	}
 	switch (row) {
 	case CC_QM_UNDO:
 		ui_undo(ui);
@@ -211,7 +388,7 @@ static void execute(cc_ui_t *ui, uint32_t row)
 		ui_copy_paste(ui);
 		break;
 	case CC_QM_QUICK_SAVE:
-		quick_save_start(ui);
+		ui_quick_save(ui);
 		break;
 	case CC_QM_SHARE:
 		ui_share_toggle(ui, -1);
@@ -251,13 +428,31 @@ static void execute(cc_ui_t *ui, uint32_t row)
 
 void qm_input(cc_ui_t *ui, const cc_pad_state_t *pad)
 {
-	if (cc_pad_pressed(pad, CC_BTN_DPAD_UP))
+	// Up / down repeat while held (time based, blades.c), as on the dashboard.
+	const uint32_t before = ui->qm_sel;
+	if (pad->repeat & CC_BTN_DPAD_UP)
 		ui->qm_sel = ui->qm_sel == 0 ? QM_ROWS - 1 : ui->qm_sel - 1;
-	if (cc_pad_pressed(pad, CC_BTN_DPAD_DOWN))
+	if (pad->repeat & CC_BTN_DPAD_DOWN)
 		ui->qm_sel = (ui->qm_sel + 1) % QM_ROWS;
+	if (ui->qm_sel != before)
+		qm_end_edit(ui);
 	ui->qm_scroll = first_row(ui);
+	const uint32_t row = ui->qm_sel % QM_ROWS;
+	if (is_setting(row)) {
+		// SONG SETTINGS: left / right change the value (repeating), LT / RT in big steps.
+		if (pad->repeat & CC_BTN_DPAD_RIGHT)
+			setting_adjust(ui, row, +1, false);
+		if (pad->repeat & CC_BTN_DPAD_LEFT)
+			setting_adjust(ui, row, -1, false);
+		if (cc_pad_pressed(pad, CC_BTN_RT))
+			setting_adjust(ui, row, +1, true);
+		if (cc_pad_pressed(pad, CC_BTN_LT))
+			setting_adjust(ui, row, -1, true);
+		if (ui->qm_edit && !(pad->buttons & (CC_BTN_DPAD_LEFT | CC_BTN_DPAD_RIGHT | CC_BTN_LT | CC_BTN_RT)))
+			qm_end_edit(ui);
+	}
 	if (cc_pad_pressed(pad, CC_BTN_A))
-		execute(ui, ui->qm_sel % QM_ROWS);
+		execute(ui, row);
 
 	const cc_ui_rip_t *x = &cc_ui_data()->extraction;
 	if (x->active) {
@@ -268,7 +463,7 @@ void qm_input(cc_ui_t *ui, const cc_pad_state_t *pad)
 				cc_ripper_toggle_pause();
 			else
 				cc_ui_data_extraction_pause(!x->paused);
-			ui_set_status(ui, x->paused ? "Extraction paused" : "Extraction resumed");
+			ui_set_status(ui, x->paused ? "Extraction resumed" : "Extraction paused"); // x is the state before the toggle
 		}
 		if (cc_pad_pressed(pad, CC_BTN_Y)) {
 			if (cc_ripper_active())
@@ -638,5 +833,100 @@ void toast_draw(const cc_ui_t *ui)
 		rip->paused ? "Media Extraction Paused  \xE2\x80\xA2  [BACK / SELECT] to View Progress"
 			    : "Media Extraction in Progress  \xE2\x80\xA2  [BACK / SELECT] to View Progress");
 	w_progress(x + 14, y + 36, 468, 9, rip->progress, ui->time, !rip->paused);
+	cc_r_set_alpha(base);
+}
+
+// --- Status toast ----------------------------------------------------------------------------------------
+//
+// Every action's result (ui_set_status): the dashboard's notification pill, bottom centre over the
+// page, in the extraction toast's materials (frosted white in the light theme, smoked glass in the
+// dark), with the chrome orb - or the amber warning sign when something could not be done. It rises
+// in with the dashboard's ease-out, holds while there is something to read, then fades.
+
+static bool status_is_warning(const char *s)
+{
+	static const char *const k[] = { "Can't", "Couldn't", "failed", "Failed", "Nothing", "unavailable", "Busy",
+		"OFFLINE", "offline", "not configured", "No ", "needs", "error", "Error" };
+	for (uint32_t i = 0; i < sizeof k / sizeof k[0]; i++)
+		if (strstr(s, k[i]))
+			return true;
+	return false;
+}
+
+enum {
+	STATUS_MAX_W = 860,
+};
+
+void status_draw(const cc_ui_t *ui)
+{
+	// Line break and width, worked out once per message.
+	static uint32_t cached_seq = ~0u;
+	static char line1[160], line2[160];
+	static float text_w;
+	static bool warn;
+	if (cached_seq != ui->status_seq) {
+		cached_seq = ui->status_seq;
+		warn = status_is_warning(ui->status);
+		snprintf(line1, sizeof line1, "%s", ui->status);
+		line2[0] = 0;
+		text_w = cc_text_width(CC_FONT_M16, 0, line1);
+		if (text_w > STATUS_MAX_W) {
+			// Two lines: break at the last space that keeps the first within the width.
+			size_t cut = 0;
+			for (size_t i = 1; ui->status[i]; i++) {
+				if (ui->status[i] != ' ')
+					continue;
+				char head[160];
+				snprintf(head, sizeof head, "%.*s", (int)i, ui->status);
+				if (cc_text_width(CC_FONT_M16, 0, head) > STATUS_MAX_W)
+					break;
+				cut = i;
+			}
+			if (cut) {
+				snprintf(line1, sizeof line1, "%.*s", (int)cut, ui->status);
+				snprintf(line2, sizeof line2, "%s", ui->status + cut + 1);
+			}
+			const float w1 = cc_text_width(CC_FONT_M16, 0, line1), w2 = cc_text_width(CC_FONT_M16, 0, line2);
+			text_w = w1 > w2 ? w1 : w2;
+			if (text_w > STATUS_MAX_W)
+				text_w = STATUS_MAX_W;
+		}
+	}
+	const float age = ui->status_dur - ui->status_t;
+	const float in = cc_ease_out_cubic(cc_clamp01(age / 0.22f));
+	const float out = cc_clamp01(ui->status_t / 0.4f);
+	const float a = in * out;
+	if (a <= 0.0f)
+		return;
+	const float d = ui_dark();
+	const bool two = line2[0] != 0;
+	const float h = two ? 64.0f : 44.0f;
+	const float w = text_w + 76.0f;
+	const float x = (CC_SCREEN_W - w) * 0.5f + 40.0f; // centred on the page (the tab fan takes the left)
+	const float y = 574.0f - (two ? 20.0f : 0.0f) + (1.0f - in) * 26.0f;
+	const float base = cc_r_alpha();
+	cc_r_reset_layer();
+	cc_r_set_alpha(base * a);
+	cc_r_glow(x + 2, y + 5, w - 4, h, 12, 14.0f, rgba(0x000000, 0.38f));
+	cc_r_rrect(x, y, w, h, 12, ui_tc(0xF7F9FA, 0.97f, 0x4A5A65, 0.94f), ui_tc(0xDCE2E6, 0.97f, 0x26323A, 0.96f));
+	cc_r_rrect(x + 2, y + 2, w - 4, h * 0.46f, 11, rgba(0xFFFFFF, 0.62f - 0.45f * d), rgba(0xFFFFFF, 0.0f));
+	cc_r_rrect_stroke(x, y, w, h, 12, 1.3f, ui_tc(0xA3AFB7, 1.0f, 0xB8C6CF, 0.6f));
+	// A thin lime (or amber) light along the bottom edge, the blades' accent.
+	const cc_color_t accent = warn ? rgb(0xF0A030) : cc_theme()->accent_lime;
+	cc_r_rrect(x + 14, y + h - 4, w - 28, 2.5f, 1.2f, cc_color_alpha(accent, 0.9f), cc_color_alpha(accent, 0.6f));
+	const float cy = y + h * 0.5f;
+	if (warn)
+		w_icon(CC_ICON_WARNING, x + 14, cy - 13, 26, rgb(0xE8A030));
+	else
+		w_orb(x + 27, cy, 13);
+	const cc_color_t ink = ui_tc(0x161C20, 1.0f, 0xF4F7F9, 1.0f), sh = ui_tc(0xFFFFFF, 0.6f, 0x000000, 0.45f);
+	cc_r_push_clip(x + 50, y, w - 60, h);
+	if (two) {
+		cc_txt_sh(CC_FONT_M16, x + 52, y + 14, ink, sh, line1);
+		cc_txt_sh(CC_FONT_M16, x + 52, y + 36, ink, sh, line2);
+	} else {
+		cc_txt_sh(CC_FONT_M16, x + 52, cy - cc_text_cap(CC_FONT_M16) * 0.5f - 1.0f, ink, sh, line1);
+	}
+	cc_r_pop_clip();
 	cc_r_set_alpha(base);
 }

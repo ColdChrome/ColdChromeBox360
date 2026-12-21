@@ -18,11 +18,25 @@ Each module has one owning role. Cross-role calls go only through the headers li
 | Core / HW thread | Thread | Priority | Work |
 |---|---|---|---|
 | Core 0 / 0 | main | 0 | input poll, UI state, animation, Xenos command recording, present |
+| Core 0 / 1 | (idle on purpose) | | leaves Core 0's issue slots to the UI thread |
 | Core 1 / 2 | audio feeder | +4 requested | waits on `xsdk_audio_next_frame`, renders 256 samples, queues |
-| Core 2 / 4 | worker (Phase 5) | -3 | disc ripper, metadata scraper; blocks when idle |
+| Core 1 / 3 | logflush | -3 | drains the lock-free log ring to `game:\coldchromebox360.log` every 25 ms (kept light: DSP sibling) |
+| Core 2 / 4 | storage, ripper | -3 | scans, bank parsing, decodes, project/bounce I/O; disc rips. Shares the thread with the kernel's audio callback |
+| Core 2 / 5 | stream | 0 | decodes streamed songs (local or LAN) ahead into the engine's stream ring |
+| Core 2 / 5 | peernet, peerfetch | -3 | LAN beacon, HTTP Range server, library fetches, network bring-up retries; stream read-ahead and Save-to-Local |
 
 The kernel's own audio callback runs briefly on hardware thread 4 every 5.33 ms (xsdk
-docs/GUIDE.md, "Audio"), which is why the Core 2 worker runs below normal priority.
+docs/GUIDE.md, "Audio"), which is why the hw 4 workers run below normal priority. Every thread off
+hw 0/2 blocks on an event, condition variable or `poll()` when idle. `src/core/cc_thread.h` is the
+source of truth (`CC_HW_THREAD_*`, `CC_PRIORITY_*`).
+
+Blocking LAN I/O (the `peerN:` drive) is allowed only on threads that set the per-thread may-block
+flag (`cc_thread_set_may_block`): the workers and the peer threads do, the UI and DSP threads never.
+
+Logging (`cc_log`, `cc_check`) never blocks the caller once `cc_storage_init` has started the ring
+(`cc_log_start`): lines are formatted into a fixed 256-line lock-free ring and written by
+"logflush"; a full ring drops lines and the flusher reports how many. `cc_storage_shutdown` stops
+the ring and flushes synchronously.
 
 ## Real-time audio rules
 

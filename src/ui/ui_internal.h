@@ -97,6 +97,8 @@ typedef enum {
 } ui_step_t;
 void w_step(float x, float y, float w, float h, ui_step_t kind, float glow, float flash);
 // Look cache counters (widgets.c): replays, recordings, and recordings that overflowed and drew directly.
+// The flash halo under step pads (off while the page is moving: the white flash still shows).
+void w_step_flash_glow(bool on);
 void ui_look_stats(uint32_t *hits, uint32_t *records, uint32_t *fallbacks);
 // Cached block (widgets.c): draw() is recorded once per distinct key (+ the theme blend) and replayed
 // in place after that. draw() must depend on nothing but the key and the theme, and must not change
@@ -278,7 +280,31 @@ float ui_legend_run(const ui_legend_t *l, uint32_t n, float x, float cy, float g
 // Overlays
 void qm_draw(const cc_ui_t *ui);
 void qm_input(cc_ui_t *ui, const cc_pad_state_t *pad);
+// Commits a SONG SETTINGS change still held open (the Quick Menu closes, or the D-pad was released).
+void qm_end_edit(cc_ui_t *ui);
 void toast_draw(const cc_ui_t *ui);
+// The status toast (ui_set_status): bottom centre, over everything but the perf HUD.
+void status_draw(const cc_ui_t *ui);
+// Song Player: RS previews the Chop Lab slice there (true) instead of play / pause.
+bool song_rs_preview(cc_ui_t *ui);
+// Crate Digger: RS auditions the loaded sample there (true) instead of play / pause.
+bool crate_rs_preview(cc_ui_t *ui);
+// Per-frame watchers that turn background results (rips, saves, streams, scans, bounces, remote
+// project loads) into status toasts, and apply a remote project once it has loaded.
+void ui_events_update(cc_ui_t *ui);
+// The Chop Lab's waveform (lab_view.c): min / max per column of the whole source or the region,
+// cached until the source or region changes. NULL when no sample is loaded.
+enum {
+	UI_WAVE_MAX = 256,
+};
+typedef struct {
+	uint32_t n;
+	uint32_t first, last; // source frames the columns cover
+	float mins[UI_WAVE_MAX], maxs[UI_WAVE_MAX];
+} ui_wave_t;
+const ui_wave_t *ui_lab_wave(bool whole, uint32_t columns);
+void ui_wave_draw(const ui_wave_t *w, float x, float y, float width, float h, cc_color_t color, float amp);
+float ui_wave_x(const ui_wave_t *w, float x, float width, uint32_t frame); // a source frame's x
 void vault_draw(const cc_ui_t *ui);
 void vault_input(cc_ui_t *ui, const cc_pad_state_t *pad);
 
@@ -300,6 +326,7 @@ void ui_play_toggle(cc_ui_t *ui);
 void ui_play(cc_ui_t *ui, cc_play_mode_t mode, uint32_t start);
 void ui_stop(cc_ui_t *ui);
 void ui_set_status(cc_ui_t *ui, const char *text);
+void ui_quick_save(cc_ui_t *ui);           // Quick Save on the worker (status toast with the result)
 void ui_switch_view(cc_ui_t *ui, cc_view_t view, cc_transition_t how);
 
 // Flash every cell of a pattern (whole-pattern undo/redo, paste, reroll).

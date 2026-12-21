@@ -16,6 +16,7 @@
 #include "audio/audio_thread.h"
 #include "audio/dsp_drum.h"
 #include "core/cc_endian.h"
+#include "core/cc_log.h"
 #include "core/cc_pool.h"
 #include "core/cc_thread.h"
 #include "storage/adpcm.h"
@@ -1624,6 +1625,75 @@ static bool disc_done(void)
 	return cc_ripper_disc_ready();
 }
 
+
+// --- Non-blocking log ring (core/cc_log.c) ----------------------------------------------------------
+static volatile uint32_t g_log_lines, g_log_drop_lines, g_log_bad;
+
+static void log_count_sink(const char *line)
+{
+	if (strstr(line, "dropped (log ring full)"))
+		__atomic_fetch_add(&g_log_drop_lines, 1u, __ATOMIC_RELAXED);
+	else if (!strncmp(line, "[INF] logtest: line ", 20))
+		__atomic_fetch_add(&g_log_lines, 1u, __ATOMIC_RELAXED);
+	else if (strstr(line, "logtest"))
+		__atomic_fetch_add(&g_log_bad, 1u, __ATOMIC_RELAXED);
+}
+
+static uint32_t log_spam_thread(void *ctx)
+{
+	const uint32_t id = (uint32_t)(uintptr_t)ctx;
+	for (uint32_t i = 0; i < 300; i++) {
+		CC_LOGI("logtest", "line %u from %u", (unsigned)i, (unsigned)id);
+		if ((i & 31) == 0)
+			cc_thread_sleep_ms(1);
+	}
+	return 0;
+}
+
+static void test_log_ring(void)
+{
+	const bool was_async = cc_log_async();
+	cc_log_set_sink(log_count_sink);
+	EXPECT(cc_log_start() && cc_log_async());
+	const uint32_t dropped0 = cc_log_dropped();
+	g_log_lines = g_log_drop_lines = g_log_bad = 0;
+	cc_thread_sleep_ms(50); // the host trampoline frees its start block inside the new thread
+	// Producers never touch the heap or block on the sink.
+	const unsigned long heap0 = cc_test_heap_calls();
+	uint64_t worst = 0;
+	for (uint32_t i = 0; i < 100; i++) {
+		const uint64_t t0 = cc_time_us();
+		CC_LOGI("logtest", "line %u from main", (unsigned)i);
+		const uint64_t dt = cc_time_us() - t0;
+		worst = dt > worst ? dt : worst;
+	}
+	EXPECT(cc_test_heap_calls() == heap0);
+	EXPECT(worst < 2000); // formatting only (generous for a loaded CI box)
+	static cc_thread_t th[3];
+	for (uint32_t i = 0; i < 3; i++)
+		EXPECT(cc_thread_start(&th[i], "logspam", log_spam_thread, (void *)(uintptr_t)i, CC_HW_THREAD_WORKER,
+			CC_PRIORITY_WORKER, 64 * 1024));
+	for (uint32_t i = 0; i < 3; i++)
+		cc_thread_join(&th[i], 5000);
+	cc_log_flush();
+	cc_thread_sleep_ms(60);
+	cc_log_flush();
+	const uint32_t dropped = cc_log_dropped() - dropped0;
+	// Every line is written once or counted as dropped; none is garbled or lost silently.
+	EXPECT(g_log_lines + dropped == 100 + 3 * 300);
+	EXPECT(g_log_bad == 0);
+	EXPECT(dropped == 0 || g_log_drop_lines > 0);
+	// Stop flushes and switches back to synchronous writes.
+	cc_log_stop();
+	EXPECT(!cc_log_async());
+	const uint32_t before = g_log_lines;
+	CC_LOGI("logtest", "line sync");
+	EXPECT(g_log_lines == before + 1);
+	cc_log_set_sink(NULL);
+	if (was_async)
+		(void)cc_log_start();
+}
+
 static void test_storage_provider(void)
 {
 	cc_vfs_remove("game:\\crate_index.bin");
@@ -1694,6 +1764,48 @@ static void test_storage_provider(void)
 	}
 	cc_ripper_snapshot(&rs);
 	EXPECT(rs.state == CC_RIP_DONE && cc_vfs_exists("hdd:\\Samples\\Ripped\\Lofi Album\\01.wav"));
+	// The finished rip queues a rescan by itself: the new album shows up without the user asking.
+	{
+		const uint32_t gen0 = cc_browser_index()->generation;
+		bool found = false;
+		for (int i = 0; i < 1000 && !found; i++) {
+			cc_storage_tick();
+			const cc_crate_index_t *ix = cc_browser_index();
+			if (ix->generation != gen0 && !cc_browser_busy())
+				for (uint32_t k = 0; k < ix->count; k++)
+					if (strstr(ix->items[k].path, "Ripped\\Lofi Album"))
+						found = true;
+			if (!found)
+				cc_thread_sleep_ms(5);
+		}
+		EXPECT(found);
+		char what[64];
+		cc_browser_scanned_summary(what, sizeof what);
+		EXPECT(strstr(what, "HDD1") != NULL && strstr(what, ":") == NULL);
+	}
+	// The UI strings are rebuilt only when something they show changes, not every frame.
+	{
+		for (int i = 0; i < 20; i++)
+			cc_storage_tick();
+		const uint32_t r0 = cc_storage_ui_refresh_count();
+		for (int i = 0; i < 50; i++)
+			cc_storage_tick();
+		EXPECT(cc_storage_ui_refresh_count() == r0);
+		cc_storage_games_scroll(1);
+		cc_storage_tick();
+		EXPECT(cc_storage_ui_refresh_count() == r0 + 1);
+		EXPECT(cc_ui_data()->games[0].title && cc_storage_game(1) &&
+			!strcmp(cc_ui_data()->games[0].title, cc_storage_game(1)->name));
+		cc_storage_games_scroll(0);
+		cc_storage_ui_invalidate();
+		cc_storage_tick();
+		EXPECT(cc_storage_ui_refresh_count() == r0 + 2);
+		// The provider never ticks by itself.
+		const uint32_t r1 = cc_storage_ui_refresh_count();
+		cc_thread_sleep_ms(20);
+		(void)cc_storage_ui_provider();
+		EXPECT(cc_storage_ui_refresh_count() == r1);
+	}
 	cc_ui_data_bind(NULL);
 	cc_storage_shutdown();
 }
@@ -1777,6 +1889,14 @@ static void lib_add(uint32_t id, cc_share_cat_t cat, const char *title, const ch
 
 static uint8_t g_peer_blob[600 * 1024];
 
+static volatile int g_worker_may_block;
+
+static void probe_may_block_job(void *ctx)
+{
+	(void)ctx;
+	g_worker_may_block = cc_vfs_peer_io_allowed() && cc_thread_may_block() ? 1 : 2;
+}
+
 static void test_peer_vfs(void)
 {
 	char p[CC_PATH_MAX];
@@ -1847,16 +1967,26 @@ static void test_peer_vfs(void)
 	cc_dir_t d;
 	EXPECT(!cc_dir_open(&d, "peer1:\\"));
 
-	// Core 0 and Core 1 are refused (blocking network I/O); Core 2 is fine.
-	cc_vfs_peer_simulate_hw(0);
+	// A thread that never said it may block (the UI, the DSP) is refused; a worker is fine.
+	cc_vfs_peer_enforce(true);
+	cc_thread_set_may_block(false);
 	EXPECT(!cc_vfs_peer_io_allowed() && !cc_file_open_read(&f, "peer1:\\000000AB.bin") &&
 		!cc_vfs_stat("peer1:\\000000AB.bin", NULL, NULL));
-	cc_vfs_peer_simulate_hw(2);
-	EXPECT(!cc_file_open_read(&f, "peer1:\\000000AB.bin"));
-	cc_vfs_peer_simulate_hw(4);
+	cc_thread_set_may_block(true);
 	EXPECT(cc_file_open_read(&f, "peer1:\\000000AB.bin"));
 	cc_file_close(&f);
-	cc_vfs_peer_simulate_hw(-1);
+	cc_thread_set_may_block(false);
+	EXPECT(!cc_file_open_read(&f, "peer1:\\000000AB.bin"));
+	// Worker threads set the flag themselves.
+	{
+		static cc_worker_t mbw;
+		g_worker_may_block = 0;
+		EXPECT(cc_worker_start(&mbw, "mayblock-test"));
+		EXPECT(cc_worker_submit(&mbw, probe_may_block_job, NULL));
+		EXPECT(cc_worker_wait_idle(&mbw, 2000) && g_worker_may_block == 1);
+		cc_worker_stop(&mbw);
+	}
+	cc_vfs_peer_enforce(false);
 
 	// The fixed table: CC_VFS_PEER_FILES at once, then a close frees one.
 	cc_file_t fs[CC_VFS_PEER_FILES + 1];
@@ -2396,6 +2526,7 @@ void test_suite_storage_crate(void)
 	RUN(test_ripper);
 	RUN(test_movie);
 	RUN(test_vault);
+	RUN(test_log_ring);
 	RUN(test_storage_provider);
 	RUN(test_peer_vfs);
 	RUN(test_peer_decode);

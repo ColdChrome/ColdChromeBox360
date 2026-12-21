@@ -79,6 +79,9 @@ static const shot_t k_shots[] = {
 	{ "vault_swing", CC_VIEW_SEQUENCER, 6 },
 	{ "seq_flash_all", CC_VIEW_SEQUENCER, 7 },
 	{ "perf_hud", CC_VIEW_SEQUENCER, 8 },
+	// The QA worst case: all-steps flash + RB slide + vault swing + a two-line status toast.
+	{ "worst_combo", CC_VIEW_SEQUENCER, 9 },
+	{ "exit_dialog", CC_VIEW_SEQUENCER, 10 },
 };
 
 enum { P_INPUT, P_UPDATE, P_DATA, P_FILL, P_BACKDROP, P_TABS, P_PAGE, P_FOOTER, P_OVERLAY, P_TEXT, P_GPU, P_DRAW, P_N };
@@ -107,6 +110,19 @@ static void setup(cc_ui_t *ui, const shot_t *s)
 		for (uint32_t t = 0; t < CC_TRACKS; t++)
 			for (uint32_t k = 0; k < CC_STEPS_MAX; k++)
 				ui->step_flash[t][k] = 0.7f;
+		break;
+	case 9:
+		for (uint32_t t = 0; t < CC_TRACKS; t++)
+			for (uint32_t k = 0; k < CC_STEPS_MAX; k++)
+				ui->step_flash[t][k] = 0.7f;
+		ui->prev_view = CC_VIEW_SONG_PLAYER; ui->transition = CC_TRANS_SLIDE; ui->trans_t = CC_BLADE_T_HALF;
+		ui->vault_open = true; ui->vault_t = 0.35f;
+		cc_blades_status(ui, "Rip finished: Halo 3 [Xbox 360 Disc] saved to HDD1:\\Samples\\Ripped\\Halo 3 - "
+			"the folder shows in the Media Vault and the Crate Digger once the scan is done");
+		ui->status_t = ui->status_dur * 0.5f;
+		break;
+	case 10:
+		ui->quit_open = true;
 		break;
 	default: break;
 	}

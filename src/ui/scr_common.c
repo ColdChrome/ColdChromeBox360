@@ -309,6 +309,13 @@ static void header_community(const cc_ui_t *ui)
 	// Recessed info strip.
 	w_well(290, 127, 918, 30, 8);
 	info_fit(CC_FONT_B14, 308, 136, 347, ui_ink(), "COMMUNITY // CLOUD BEAT SHARING & SEED EXCHANGE");
+	if (!ui->demo) {
+		// No community server in this build: say so (the LAN hub is LS away).
+		info_fit(CC_FONT_R13, 709, 136, 217, ui_ink(), "SERVER: NOT CONFIGURED [OFFLINE]");
+		info_fit(CC_FONT_R13, 943, 136, 113, ui_ink(), "USERS ONLINE: --");
+		info_fit(CC_FONT_R13, 1072, 136, 130, ui_ink(), "SHARED SONGS: --");
+		return;
+	}
 	snprintf(buf, sizeof buf, "SERVER: %s [ONLINE]", d->server);
 	info_fit(CC_FONT_R13, 709, 136, 217, ui_ink(), buf);
 	snprintf(buf, sizeof buf, "USERS ONLINE: %u", (unsigned)d->users_online);
@@ -331,6 +338,18 @@ static void header_hub(const cc_ui_t *ui)
 	hdr_logo(352, 92, CC_FONT_LOGO51, 473, k_logo_hub + 0, 4, -1);
 	info_divider(285, 165, 920);
 	info_fit(CC_FONT_B14, 290, 174, 344, ui_ink(), "COMMUNITY // SEED EXCHANGE & ONLINE PRODUCER HUB");
+	if (!ui->demo) {
+		// PermaLAN = the consoles on this LAN (peer_stream.h), the internet server isn't configured.
+		const cc_peer_view_t *v = ui_peer_view();
+		info_fit(CC_FONT_R12, 650, 174, 183, ui_ink(), "SERVER: PERMALAN (LAN PEERS)");
+		info_fit(CC_FONT_R12, 837, 174, 66, v->online ? ui_tc(0x2E8B2E, 1.0f, 0x8EFF1A, 1.0f) : rgb(0xE8A030),
+			v->online ? "[CONNECTED]" : "[OFFLINE]");
+		snprintf(buf, sizeof buf, "LAN CONSOLES: %u", (unsigned)v->peer_count);
+		info_fit(CC_FONT_R12, 918, 174, 95, ui_ink(), buf);
+		snprintf(buf, sizeof buf, "GAMERTAG: %s", v->my_handle[0] ? v->my_handle : "THIS CONSOLE");
+		info_fit(CC_FONT_R12, 1028, 174, 172, ui_ink(), buf);
+		return;
+	}
 	info_fit(CC_FONT_R12, 650, 174, 183, ui_ink(), "SERVER: PERMALAN STEALTH ONLINE");
 	info_fit(CC_FONT_R12, 837, 174, 66, ui_tc(0x2E8B2E, 1.0f, 0x8EFF1A, 1.0f), "[CONNECTED]");
 	snprintf(buf, sizeof buf, "USERS ONLINE: %u", (unsigned)d->hub_users_online);
@@ -404,11 +423,11 @@ static const ui_legend_t k_foot_crate[] = {
 };
 static const ui_legend_t k_foot_song[] = {
 	L(A, "Play/Pause", 232, 694), L(X, "Rip Track", 332, 694), L(Y, "Chop & Slice", 422, 694),
-	L(B, "Stop/Back", 525, 694), L(LB_RB, "Switch Blades", 620, 694), L(LT_RT, "Time Stretch / Pitch", 760, 694),
-	L(RS, "Preview Chop", 921, 694), L(ORB, "COLDCHROMEBOX 360 v1.0", 1030, 694),
+	L(B, "Stop/Back", 525, 694), L(LB_RB, "Switch Blades", 620, 694), L(LT_RT, "Time Stretch / Pitch", 772, 694),
+	L(RS, "Preview Chop", 936, 694), L(ORB, "COLDCHROMEBOX 360 v1.0", 1042, 694),
 };
 static const ui_legend_t k_foot_drums[] = {
-	L(A, "Select Parameter", 272, 653), L(X, "Trigger Voice / Audition", 432, 653), L(Y, "Swap 808/909", 630, 653),
+	L(A, "Select Parameter", 272, 653), L(X, "Trigger Voice / Audition", 432, 653), L(Y, "Swap Kit", 630, 653),
 	L(B, "Back to Sequencer", 773, 653), L(LB_RB, "Switch Blades", 272, 678), L(LT_RT, "Solo / Mute Track", 432, 678),
 	L(RS, "Play Pattern", 618, 678), L(ORB, "COLDCHROMEBOX 360 v1.0", 745, 678),
 };

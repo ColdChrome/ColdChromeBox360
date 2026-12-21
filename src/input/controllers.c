@@ -5,6 +5,7 @@
 
 #include "../core/cc_log.h"
 #include "../core/cc_platform.h"
+#include "../core/cc_thread.h"
 
 #if CC_TARGET_XBOX360
 #include "xsdk/kernel.h"
@@ -51,6 +52,9 @@ static const struct {
 };
 
 static cc_pad_state_t g_pads[CC_MAX_PADS];
+static uint32_t g_repeat_mask = CC_REPEAT_DEFAULT_MASK;
+static uint32_t g_repeat_delay_ms = CC_REPEAT_DELAY_MS;
+static uint32_t g_repeat_rate_ms = CC_REPEAT_RATE_MS;
 static uint32_t g_last_result[CC_MAX_PADS];
 
 cc_stick_t cc_stick_normalize(int16_t raw_x, int16_t raw_y, int32_t deadzone)
@@ -83,7 +87,7 @@ static float trigger_normalize(uint8_t raw)
 	return (float)(raw - CC_TRIGGER_DEADZONE) / (float)(255 - CC_TRIGGER_DEADZONE);
 }
 
-void cc_pad_apply_xinput(cc_pad_state_t *pad, const cc_xinput_raw_t *raw, bool connected)
+void cc_pad_apply_xinput_at(cc_pad_state_t *pad, const cc_xinput_raw_t *raw, bool connected, uint64_t now_us)
 {
 	const uint32_t previous = pad->buttons;
 	uint32_t now = 0;
@@ -110,19 +114,52 @@ void cc_pad_apply_xinput(cc_pad_state_t *pad, const cc_xinput_raw_t *raw, bool c
 	pad->buttons = now;
 	pad->pressed = now & ~previous;
 	pad->released = previous & ~now;
+	pad->poll_us = now_us;
 
-	// D-pad auto-repeat for menu and grid navigation.
-	pad->repeat = pad->pressed;
-	static const uint32_t dirs[4] = { CC_BTN_DPAD_UP, CC_BTN_DPAD_DOWN, CC_BTN_DPAD_LEFT, CC_BTN_DPAD_RIGHT };
-	for (uint32_t i = 0; i < 4; i++) {
-		if (!(now & dirs[i])) {
-			pad->repeat_timer[i] = 0;
+	// Time-based auto-repeat for every button (menu, grid and value navigation).
+	const uint64_t delay = (uint64_t)__atomic_load_n(&g_repeat_delay_ms, __ATOMIC_RELAXED) * 1000u;
+	const uint64_t rate = (uint64_t)__atomic_load_n(&g_repeat_rate_ms, __ATOMIC_RELAXED) * 1000u;
+	uint32_t rep = pad->pressed;
+	for (uint32_t i = 0; i < CC_PAD_BUTTON_BITS; i++) {
+		const uint32_t bit = 1u << i;
+		if (!(now & bit))
 			continue;
+		if (pad->pressed & bit) {
+			pad->down_us[i] = now_us;
+			pad->next_repeat_us[i] = now_us + delay;
+		} else if (now_us >= pad->next_repeat_us[i]) {
+			rep |= bit;
+			// One pulse per poll; after a long frame, restart the cadence instead of bursting.
+			pad->next_repeat_us[i] += rate;
+			if (pad->next_repeat_us[i] <= now_us)
+				pad->next_repeat_us[i] = now_us + rate;
 		}
-		const uint16_t t = ++pad->repeat_timer[i];
-		if (t >= CC_REPEAT_DELAY && (t - CC_REPEAT_DELAY) % CC_REPEAT_RATE == 0)
-			pad->repeat |= dirs[i];
 	}
+	pad->repeat_all = rep;
+	pad->repeat = pad->pressed | (rep & __atomic_load_n(&g_repeat_mask, __ATOMIC_RELAXED));
+}
+
+void cc_pad_apply_xinput(cc_pad_state_t *pad, const cc_xinput_raw_t *raw, bool connected)
+{
+	cc_pad_apply_xinput_at(pad, raw, connected, cc_time_us());
+}
+
+void cc_input_set_repeat_mask(uint32_t buttons)
+{
+	__atomic_store_n(&g_repeat_mask, buttons, __ATOMIC_RELAXED);
+}
+
+uint32_t cc_input_repeat_mask(void)
+{
+	return __atomic_load_n(&g_repeat_mask, __ATOMIC_RELAXED);
+}
+
+void cc_input_set_repeat_timing(uint32_t delay_ms, uint32_t rate_ms)
+{
+	if (delay_ms)
+		__atomic_store_n(&g_repeat_delay_ms, delay_ms, __ATOMIC_RELAXED);
+	if (rate_ms)
+		__atomic_store_n(&g_repeat_rate_ms, rate_ms, __ATOMIC_RELAXED);
 }
 
 void cc_input_init(void)

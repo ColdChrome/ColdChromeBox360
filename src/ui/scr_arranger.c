@@ -20,6 +20,8 @@ enum {
 	ARR_FOCUS_TIMELINE = 0,
 	ARR_FOCUS_PALETTE,
 	ARR_FOCUS_EXPORT,
+	ARR_FOCUS_MUTES,  // TEMPO / MUTES row: left / right pick a track, A mutes it in the block
+	ARR_FOCUS_ENERGY, // ENERGY RAMPER row: LT / RT ramp the block's energy
 };
 
 static const char *const k_section[8] = { "Intro", "Verse", "Build", "Break", "Drop", "Chorus", "Outro", "Fill" };
@@ -325,39 +327,77 @@ void pick_draw(const cc_ui_t *ui)
 	w_legend_size(0);
 }
 
+// Up / down walk the rows top to bottom: blocks, mutes, energy, the palette, export.
+static const uint8_t k_focus_order[5] = { ARR_FOCUS_TIMELINE, ARR_FOCUS_MUTES, ARR_FOCUS_ENERGY, ARR_FOCUS_PALETTE,
+	ARR_FOCUS_EXPORT };
+
+static uint32_t focus_index(uint32_t focus)
+{
+	for (uint32_t i = 0; i < 5; i++)
+		if (k_focus_order[i] == focus)
+			return i;
+	return 0;
+}
+
 void arranger_input(cc_ui_t *ui, const cc_pad_state_t *pad)
 {
 	cc_song_t *s = &ui->song;
 	const uint32_t n = s->chain_length ? s->chain_length : 1;
-	if (pad->repeat & CC_BTN_DPAD_DOWN)
-		ui->arr_focus = (ui->arr_focus + 1) % 3;
-	if (pad->repeat & CC_BTN_DPAD_UP)
-		ui->arr_focus = (ui->arr_focus + 2) % 3;
+	if (pad->repeat & (CC_BTN_DPAD_DOWN | CC_BTN_DPAD_UP)) {
+		const uint32_t i = focus_index(ui->arr_focus);
+		ui->arr_focus = k_focus_order[(i + ((pad->repeat & CC_BTN_DPAD_DOWN) ? 1u : 4u)) % 5u];
+	}
 	if (pad->repeat & (CC_BTN_DPAD_LEFT | CC_BTN_DPAD_RIGHT)) {
 		const int d = (pad->repeat & CC_BTN_DPAD_RIGHT) ? 1 : -1;
 		if (ui->arr_focus == ARR_FOCUS_PALETTE)
 			ui->arr_slot = (ui->arr_slot + 8 + (uint32_t)d) % 8;
+		else if (ui->arr_focus == ARR_FOCUS_MUTES)
+			ui->arr_track = (ui->arr_track + CC_TRACKS + (uint32_t)d) % CC_TRACKS;
 		else
 			ui->arr_block = (ui->arr_block + n + (uint32_t)d) % n;
 	}
 	char msg[128];
 	if (cc_pad_pressed(pad, CC_BTN_A)) {
-		// Place the palette's pattern on the selected block, or append a block past the end.
-		const uint32_t slot = ui->arr_slot < 4 ? ui->arr_slot : 16 + (ui->arr_slot - 4);
-		chain_cmd(ui, "Place");
-		if (ui->arr_focus == ARR_FOCUS_PALETTE && s->chain_length < CC_CHAIN_MAX) {
-			cc_chain_block_t *b = &s->chain[s->chain_length++];
-			memset(b, 0, sizeof *b);
-			b->pattern = (uint8_t)slot;
-			b->bars = 8;
-			b->energy_start = b->energy_end = s->energy;
-			b->filter_start = b->filter_end = 1.0f;
-			ui->arr_block = s->chain_length - 1u;
+		if (ui->arr_focus == ARR_FOCUS_MUTES || ui->arr_focus == ARR_FOCUS_ENERGY) {
+			if (ui->arr_focus == ARR_FOCUS_MUTES && s->chain_length) {
+				const uint32_t blk = ui->arr_block % s->chain_length, tr = ui->arr_track % CC_TRACKS;
+				chain_cmd(ui, "Mute");
+				cc_song_block_toggle_mute(s, blk, tr);
+				cc_history_commit(s);
+				ui_publish(ui);
+				snprintf(msg, sizeof msg, "Block %u: %s %s", (unsigned)(blk + 1), cc_track_info[tr].label,
+					cc_song_block_muted(s, blk, tr) ? "muted" : "unmuted");
+				ui_set_status(ui, msg);
+			} else {
+				ui_set_status(ui, ui->arr_focus == ARR_FOCUS_ENERGY ? "Energy: LT / RT ramp the block's energy" : "Place a block first (A on the palette)");
+			}
 		} else {
-			s->chain[ui->arr_block % CC_CHAIN_MAX].pattern = (uint8_t)slot;
+			// Place the palette's pattern on the selected block, or append a block past the end.
+			const uint32_t slot = ui->arr_slot < 4 ? ui->arr_slot : 16 + (ui->arr_slot - 4);
+			chain_cmd(ui, "Place");
+			char name[4];
+			cc_song_slot_name(slot, name);
+			if (ui->arr_focus == ARR_FOCUS_PALETTE && s->chain_length < CC_CHAIN_MAX) {
+				cc_chain_block_t *b = &s->chain[s->chain_length++];
+				memset(b, 0, sizeof *b);
+				b->pattern = (uint8_t)slot;
+				b->bars = 8;
+				b->energy_start = b->energy_end = s->energy;
+				b->filter_start = b->filter_end = 1.0f;
+				ui->arr_block = s->chain_length - 1u;
+				snprintf(msg, sizeof msg, "Added block %u: pattern %s (8 bars)", (unsigned)s->chain_length, name);
+			} else if (ui->arr_focus == ARR_FOCUS_PALETTE) {
+				snprintf(msg, sizeof msg, "The chain is full (%u blocks)", (unsigned)CC_CHAIN_MAX);
+			} else {
+				s->chain[ui->arr_block % CC_CHAIN_MAX].pattern = (uint8_t)slot;
+				snprintf(msg, sizeof msg, "Block %u: pattern %s", (unsigned)(ui->arr_block + 1), name);
+			}
+			// The Sequencer edits the pattern just placed (pattern bank switching).
+			s->current_pattern = (uint8_t)slot;
+			cc_history_commit(s);
+			ui_publish(ui);
+			ui_set_status(ui, msg);
 		}
-		cc_history_commit(s);
-		ui_publish(ui);
 	}
 	// X: Bounce Export, Y: Save Project - both through the device picker (LEFT / RIGHT there
 	// switches SAVE / LOAD / BOUNCE).
@@ -365,16 +405,43 @@ void arranger_input(cc_ui_t *ui, const cc_pad_state_t *pad)
 		pick_open(ui, PICK_BOUNCE);
 	if (cc_pad_pressed(pad, CC_BTN_Y))
 		pick_open(ui, PICK_SAVE);
-	(void)msg;
-	if (cc_pad_pressed(pad, CC_BTN_LT) || cc_pad_pressed(pad, CC_BTN_RT)) {
-		cc_chain_block_t *b = &s->chain[ui->arr_block % CC_CHAIN_MAX];
+	if ((cc_pad_pressed(pad, CC_BTN_LT) || cc_pad_pressed(pad, CC_BTN_RT)) && s->chain_length) {
+		const uint32_t blk = ui->arr_block % s->chain_length;
+		cc_chain_block_t *b = &s->chain[blk];
 		const int d = cc_pad_pressed(pad, CC_BTN_RT) ? 1 : -1;
-		const int bars = (int)b->bars + d;
-		if (bars >= 1 && bars <= 16) {
-			chain_cmd(ui, d > 0 ? "Add Bar" : "Delete Bar");
-			b->bars = (uint8_t)bars;
+		if (ui->arr_focus == ARR_FOCUS_ENERGY) {
+			// Energy automation: the block ramps from where the previous one ended to this target.
+			chain_cmd(ui, "Energy");
+			const float start = blk ? s->chain[blk - 1].energy_end : b->energy_start;
+			b->energy_start = start;
+			b->energy_end = cc_clamp01((float)(int)(b->energy_end * 10.0f + 0.5f) / 10.0f + 0.1f * (float)d);
 			cc_history_commit(s);
 			ui_publish(ui);
+			snprintf(msg, sizeof msg, "Block %u energy: %d%% -> %d%%", (unsigned)(blk + 1), (int)(b->energy_start * 100.0f + 0.5f),
+				(int)(b->energy_end * 100.0f + 0.5f));
+			ui_set_status(ui, msg);
+		} else {
+			const int bars = (int)b->bars + d;
+			if (bars >= 1 && bars <= 16) {
+				chain_cmd(ui, d > 0 ? "Add Bar" : "Delete Bar");
+				b->bars = (uint8_t)bars;
+				cc_history_commit(s);
+				ui_publish(ui);
+				snprintf(msg, sizeof msg, "Block %u: %d bar%s", (unsigned)(blk + 1), bars, bars == 1 ? "" : "s");
+				ui_set_status(ui, msg);
+			} else if (bars < 1 && s->chain_length > 1) {
+				// Below one bar the block itself goes (undoable).
+				chain_cmd(ui, "Delete");
+				memmove(&s->chain[blk], &s->chain[blk + 1], (size_t)(s->chain_length - blk - 1) * sizeof s->chain[0]);
+				s->chain_length--;
+				ui->arr_block = blk ? blk - 1 : 0;
+				cc_history_commit(s);
+				ui_publish(ui);
+				snprintf(msg, sizeof msg, "Block %u deleted (Undo in the Quick Menu)", (unsigned)(blk + 1));
+				ui_set_status(ui, msg);
+			} else {
+				ui_set_status(ui, bars > 16 ? "A block is at most 16 bars" : "The last block can't be deleted");
+			}
 		}
 	}
 }
@@ -422,9 +489,12 @@ void scr_arranger_draw(const cc_ui_t *ui, bool content_only)
 	// Row labels and separators.
 	static const char *const rows[3] = { "PATTERN BLOCK", "TEMPO / MUTES", "ENERGY RAMPER" };
 	static const float row_y[3] = { 256, 296, 333 };
+	static const uint32_t row_focus[3] = { ARR_FOCUS_TIMELINE, ARR_FOCUS_MUTES, ARR_FOCUS_ENERGY };
 	for (int i = 0; i < 3; i++) {
-		cc_r_line(295, row_y[i] + 1, 298.5f, row_y[i] + 4.5f, 1.5f, rgb(0xE8EEF2));
-		cc_r_line(298.5f, row_y[i] + 4.5f, 295, row_y[i] + 8, 1.5f, rgb(0xE8EEF2));
+		// The row the D-pad edits gets the lime chevron.
+		const cc_color_t c = !ui->demo && ui->arr_focus == row_focus[i] ? t->accent_lime : rgb(0xE8EEF2);
+		cc_r_line(295, row_y[i] + 1, 298.5f, row_y[i] + 4.5f, 1.5f, c);
+		cc_r_line(298.5f, row_y[i] + 4.5f, 295, row_y[i] + 8, 1.5f, c);
 		cc_txt_sh(CC_FONT_M14, 305, row_y[i], rgb(0xF4F7F9), rgba(0x000000, 0.5f), rows[i]);
 	}
 	cc_r_rect(284, 284, 924, 1, rgba(0xFFFFFF, 0.12f));
@@ -474,17 +544,30 @@ void scr_arranger_draw(const cc_ui_t *ui, bool content_only)
 		cc_txt(CC_FONT_R12, x0 + 7, 265, rgb(0x2A343C), buf);
 		// Mutes row: X marks the block's accent position, brackets its span.
 		const float mx = x0 + 2, mw = x1 - x0 - 4;
-		const uint32_t dashes = (uint32_t)(mw / 9.0f);
-		char m[40];
-		uint32_t k = 0;
-		const uint32_t xpos = dashes > 2 ? (i * 5u + 3u) % (dashes - 1u) : 0;
-		if (i > 0 && k < sizeof m - 1)
-			m[k++] = '[';
-		for (uint32_t d = 0; d < dashes && k < sizeof m - 2; d++)
-			m[k++] = d == xpos ? 'X' : '-';
-		m[k++] = ']';
-		m[k] = 0;
-		cc_txt_sh(CC_FONT_M16, mx, 293, rgb(0xF4F7F9), rgba(0x000000, 0.4f), m);
+		if (ui->demo) {
+			const uint32_t dashes = (uint32_t)(mw / 9.0f);
+			char m[40];
+			uint32_t k = 0;
+			const uint32_t xpos = dashes > 2 ? (i * 5u + 3u) % (dashes - 1u) : 0;
+			if (i > 0 && k < sizeof m - 1)
+				m[k++] = '[';
+			for (uint32_t d = 0; d < dashes && k < sizeof m - 2; d++)
+				m[k++] = d == xpos ? 'X' : '-';
+			m[k++] = ']';
+			m[k] = 0;
+			cc_txt_sh(CC_FONT_M16, mx, 293, rgb(0xF4F7F9), rgba(0x000000, 0.4f), m);
+		} else {
+			// One mark per track: X muted in this block, - playing; the mute cursor on the focused block.
+			const float cw = mw / (float)CC_TRACKS;
+			const bool focus = ui->arr_focus == ARR_FOCUS_MUTES && i == ui->arr_block;
+			for (uint32_t tr = 0; tr < CC_TRACKS; tr++) {
+				const float cx = mx + cw * ((float)tr + 0.5f);
+				const bool muted = (b->mute_mask >> tr) & 1u;
+				if (focus && tr == ui->arr_track % CC_TRACKS)
+					cc_r_rrect(cx - cw * 0.5f, 290, cw, 20, 3, cc_color_alpha(t->accent_cyan, 0.85f), cc_color_alpha(t->accent_cyan, 0.6f));
+				cc_txt_al(CC_FONT_M14, cx, 294, muted ? rgb(0xF0A030) : rgb(0xF4F7F9), CC_ALIGN_CENTER, muted ? "X" : "-");
+			}
+		}
 		if (b->mute_mask)
 			cc_r_rect(x0, 310, x1 - x0, 2, rgba(0xF0A030, 0.8f));
 		// Energy ramp points.

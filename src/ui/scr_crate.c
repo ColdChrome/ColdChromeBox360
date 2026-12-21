@@ -11,6 +11,7 @@
 #include "../sequencer/history.h"
 #include "../storage/chop.h"
 #include "../storage/crate_digger.h"
+#include "../storage/file_browser.h"
 #include "../storage/storage.h"
 
 enum {
@@ -230,6 +231,15 @@ void crate_input(cc_ui_t *ui, const cc_pad_state_t *pad)
 			slicer_press(ui);
 		}
 	}
+	// LT / RT: zoom the slicer's waveform out to the whole sample / in on the trimmed region.
+	if (cc_pad_pressed(pad, CC_BTN_RT) || cc_pad_pressed(pad, CC_BTN_LT)) {
+		const uint32_t z = cc_pad_pressed(pad, CC_BTN_RT) ? 1u : 0u;
+		if (!cc_crate_lab_ready())
+			ui_set_status(ui, "Zoom Waveform: no sample loaded (A on an AUDIO BANKS row)");
+		else if (z != ui->crate_zoom)
+			ui_set_status(ui, z ? "Zoom Waveform: trimmed region" : "Zoom Waveform: whole sample");
+		ui->crate_zoom = z;
+	}
 	if (cc_pad_pressed(pad, CC_BTN_X))
 		crate_assign(ui);
 	if (cc_pad_pressed(pad, CC_BTN_Y)) {
@@ -330,6 +340,52 @@ static void empty_narrow(float cx, float y)
 		offline ? "Connect to the LAN / Wi-Fi" : strncmp(title, "No consoles", 11) == 0 ? "Back > Add Console by IP" : sub);
 }
 
+
+// BROWSE GAMES with nothing indexed: scanning (with its live count), or how to start one.
+static void games_empty(float cx, float y)
+{
+	const cc_theme_t *t = cc_theme();
+	const cc_scan_progress_t *p = cc_browser_progress();
+	char line[128];
+	if (cc_browser_busy()) {
+		w_icon(CC_ICON_DISC, cx - 14, y - 46, 28, t->text_secondary);
+		ui_label_al(CC_FONT_M16, cx, y, CC_ALIGN_CENTER, "Scanning storage...");
+		snprintf(line, sizeof line, "%u found in %u folders", (unsigned)(p ? p->items : 0), (unsigned)(p ? p->dirs : 0));
+		cc_txt_al(CC_FONT_R13, cx, y + 26, t->text_secondary, CC_ALIGN_CENTER, line);
+		if (p && p->current[0]) {
+			cc_r_push_clip(cx - 160, y + 40, 320, 22);
+			cc_txt_al(CC_FONT_R13, cx, y + 46, t->text_secondary, CC_ALIGN_CENTER, p->current);
+			cc_r_pop_clip();
+		}
+	} else {
+		w_icon(CC_ICON_GRID, cx - 14, y - 46, 28, t->text_secondary);
+		ui_label_al(CC_FONT_M16, cx, y, CC_ALIGN_CENTER, "No titles found");
+		cc_txt_al(CC_FONT_R13, cx, y + 26, t->text_secondary, CC_ALIGN_CENTER, "Games, rips and .wav folders on any drive");
+		w_legend(cx - 62, y + 56, GLYPH_Y, "Scan Storage", CC_FONT_M14, ui_ink(), ui_ink_shadow());
+	}
+}
+
+// AUDIO BANKS with nothing listed: why, and what to press.
+static void files_empty(const cc_ui_t *ui, float cx, float y)
+{
+	const cc_theme_t *t = cc_theme();
+	const char *st = cc_crate_status();
+	w_icon(CC_ICON_FILE, cx - 14, y - 46, 28, t->text_secondary);
+	if (cc_crate_busy()) {
+		ui_label_al(CC_FONT_M16, cx, y, CC_ALIGN_CENTER, "Reading the title's audio...");
+	} else if (ui->demo || cc_storage_game_total() == 0) {
+		ui_label_al(CC_FONT_M16, cx, y, CC_ALIGN_CENTER, "No audio listed yet");
+		cc_txt_al(CC_FONT_R13, cx, y + 26, t->text_secondary, CC_ALIGN_CENTER, "Scan storage (Y), then A on a title in BROWSE GAMES");
+		return;
+	} else {
+		ui_label_al(CC_FONT_M16, cx, y, CC_ALIGN_CENTER, "No .xwb / .wav banks here");
+	}
+	cc_r_push_clip(cx - 255, y + 16, 510, 24);
+	cc_txt_al(CC_FONT_R13, cx, y + 26, t->text_secondary, CC_ALIGN_CENTER,
+		st && st[0] ? st : "A on a title in BROWSE GAMES lists its banks and waves");
+	cc_r_pop_clip();
+}
+
 // Slicer readout; the control the D-pad edits gets a lit plate.
 static void ctl_label(float x, float y, const char *text, bool sel)
 {
@@ -339,6 +395,95 @@ static void ctl_label(float x, float y, const char *text, bool sel)
 		cc_r_rrect_stroke(x - 4, y - 4, w + 8, 18, 4, 1.0f, rgba(0xFFE0B8, 0.9f));
 	}
 	cc_txt(CC_FONT_M13, x, y, rgb(0xF4F4F0), text);
+}
+
+
+// The reference's slicer (preview screenshots): the placeholder sample with its markers.
+static void slicer_demo(const cc_ui_t *ui, const cc_ui_data_t *d, float wx, float wy, float ww, float wh)
+{
+	const float span = d->slice_len_s > 0.0f ? d->slice_len_s : 1.0f;
+	// Time axis: the sample's length over the display (0.12 s lands at x 733, 0.84 s at 1072 as in
+	// the render); the orange part is what has been auditioned so far.
+	const float pps = (ww - 12.0f) / (span * 1.08f);
+	const float xs = wx + 6 + d->slice_start_s * pps, xend = wx + 6 + d->slice_end_s * pps;
+	const float xe = wx + 6 + 0.44f * pps;
+	cc_r_push_clip(wx, wy, xe - wx, wh);
+	w_wave_bars(wx + 6, wy + 8, ww - 12, wh - 16, 21, rgb(0xF4A050), 1.0f);
+	cc_r_pop_clip();
+	cc_r_push_clip(xe, wy, wx + ww - xe, wh);
+	w_wave_bars(wx + 6, wy + 8, ww - 12, wh - 16, 21, rgb(0x9CE4F4), 1.0f);
+	cc_r_pop_clip();
+	cc_r_rect(xs, wy + 2, 2, wh - 4, rgb(0xF4A050));
+	cc_r_rect(xe, wy + 2, 2, wh - 4, rgb(0xF4A050));
+	cc_r_rect(xend, wy + 2, 2, wh - 4, rgb(0x9CE4F4));
+	cc_r_rect(xs, wy + 2, xe - xs, wh - 4, rgba(0xF4A050, 0.10f));
+	char buf[64];
+	const bool slicer = ui->crate_focus == FOCUS_SLICER;
+	snprintf(buf, sizeof buf, "START: %.2fs", (double)d->slice_start_s);
+	ctl_label(xs + 4, 488, buf, slicer && ui->crate_ctl == CTL_START);
+	snprintf(buf, sizeof buf, "END: %.2fs", (double)d->slice_end_s);
+	ctl_label(xend + 6, 488, buf, slicer && ui->crate_ctl == CTL_END);
+}
+
+// The live slicer: the Chop Lab's real waveform (whole sample, or the region when zoomed with RT),
+// the trimmed region in orange, START / END markers whose labels never overlap.
+static void slicer_live(const cc_ui_t *ui, float wx, float wy, float ww, float wh)
+{
+	const bool slicer = ui->crate_focus == FOCUS_SLICER;
+	const bool ready = cc_crate_lab_ready();
+	const bool zoom = ui->crate_zoom != 0;
+	const ui_wave_t *wv = ready ? ui_lab_wave(!zoom, 200) : NULL;
+	char sbuf[32], ebuf[32];
+	if (!wv) {
+		w_icon(CC_ICON_WAVE, wx + ww * 0.5f - 12, wy + 12, 24, rgba(0x9CE4F4, 0.8f));
+		cc_txt_al(CC_FONT_M14, wx + ww * 0.5f, wy + 44, rgb(0xF0F6F8), CC_ALIGN_CENTER,
+			cc_crate_busy() ? "DECODING SAMPLE..." : "NO SAMPLE LOADED");
+		cc_txt_al(CC_FONT_R13, wx + ww * 0.5f, wy + 66, rgb(0x9AB2BE), CC_ALIGN_CENTER,
+			"A on a .wav or a bank entry in AUDIO BANKS loads it here");
+		snprintf(sbuf, sizeof sbuf, "START: --");
+		snprintf(ebuf, sizeof ebuf, "END: --");
+		ctl_label(wx + 8, 488, sbuf, slicer && ui->crate_ctl == CTL_START);
+		ctl_label(wx + ww - 8 - cc_text_width(CC_FONT_M13, 0, ebuf), 488, ebuf, slicer && ui->crate_ctl == CTL_END);
+		return;
+	}
+	const cc_chop_lab_t *lab = cc_crate_lab();
+	const float x0 = wx + 6, w = ww - 12;
+	const float xs = ui_wave_x(wv, x0, w, lab->start), xe = ui_wave_x(wv, x0, w, lab->end);
+	cc_r_push_clip(wx, wy, ww, wh);
+	cc_r_rect(xs, wy + 2, xe - xs, wh - 4, rgba(0xF4A050, 0.12f));
+	// Outside the region in cyan, inside in orange.
+	cc_r_push_clip(wx, wy, xs - wx, wh);
+	ui_wave_draw(wv, x0, wy + 22, w, wh - 30, rgb(0x9CE4F4), 1.0f);
+	cc_r_pop_clip();
+	cc_r_push_clip(xs, wy, xe - xs, wh);
+	ui_wave_draw(wv, x0, wy + 22, w, wh - 30, rgb(0xF4A050), 1.0f);
+	cc_r_pop_clip();
+	cc_r_push_clip(xe, wy, wx + ww - xe, wh);
+	ui_wave_draw(wv, x0, wy + 22, w, wh - 30, rgb(0x9CE4F4), 1.0f);
+	cc_r_pop_clip();
+	cc_r_rect(xs - 1, wy + 2, 2, wh - 4, rgb(0xF4A050));
+	cc_r_rect(xe - 1, wy + 2, 2, wh - 4, rgb(0xF4A050));
+	cc_r_pop_clip();
+	snprintf(sbuf, sizeof sbuf, "START: %.2fs", (double)cc_lab_seconds(lab, lab->start));
+	snprintf(ebuf, sizeof ebuf, "END: %.2fs", (double)cc_lab_seconds(lab, lab->end));
+	const float sw = cc_text_width(CC_FONT_M13, 0, sbuf), ew = cc_text_width(CC_FONT_M13, 0, ebuf);
+	// START right of its marker (kept inside), END left of its marker; if they would meet, END goes
+	// right of its marker instead, and if there is no room there either, on a second row.
+	float sx = xs + 5;
+	if (sx + sw > wx + ww - 6)
+		sx = wx + ww - 6 - sw;
+	float ex = xe - 5 - ew, ey = 488;
+	if (ex < sx + sw + 10) {
+		ex = xe + 6;
+		if (ex + ew > wx + ww - 6) {
+			ex = wx + ww - 6 - ew;
+			ey = 508;
+		}
+	}
+	ctl_label(sx, 488, sbuf, slicer && ui->crate_ctl == CTL_START);
+	ctl_label(ex, ey, ebuf, slicer && ui->crate_ctl == CTL_END);
+	if (zoom)
+		cc_txt_al(CC_FONT_M12, wx + ww - 8, wy + wh - 16, rgba(0xF4F4F0, 0.8f), CC_ALIGN_RIGHT, "ZOOM: REGION");
 }
 
 void scr_crate_draw(const cc_ui_t *ui, bool content_only)
@@ -377,6 +522,8 @@ void scr_crate_draw(const cc_ui_t *ui, bool content_only)
 			if (!sel && first + i + 1 != ui->crate_game && i + 1 < d->game_count)
 				w_divider(306, y + 60, 330);
 		}
+		if (d->game_count == 0)
+			games_empty(471, 410);
 	}
 	cc_r_pop_clip();
 
@@ -386,6 +533,8 @@ void scr_crate_draw(const cc_ui_t *ui, bool content_only)
 	const uint32_t ffirst = files_first();
 	for (uint32_t i = 0; i < d->file_count && i < FILE_ROWS; i++)
 		file_row(&d->files[i], 243 + (float)i * 31.5f, ffirst + i == ui->crate_file);
+	if (d->file_count == 0)
+		files_empty(ui, 927, 320);
 
 	// Slicer.
 	w_panel_titled(661, 445, 532, 172, 10, 29, NULL, CC_FONT_M18);
@@ -394,33 +543,26 @@ void scr_crate_draw(const cc_ui_t *ui, bool content_only)
 	cc_r_rrect(wx, wy, ww, wh, 6, rgb(0x34505C), rgb(0x1C2C34));
 	cc_r_rrect_stroke(wx, wy, ww, wh, 6, 1.0f, rgba(0x0A1418, 0.8f));
 	cc_r_rect(wx + 2, wy + wh * 0.5f, ww - 4, 1, rgba(0x8FD8F0, 0.25f));
-	const float span = d->slice_len_s > 0.0f ? d->slice_len_s : 1.0f;
-	// Time axis: the sample's length over the display (0.12 s lands at x 733, 0.84 s at 1072 as in
-	// the render); the orange part is what has been auditioned so far.
-	const float pps = (ww - 12.0f) / (span * 1.08f);
-	const float xs = wx + 6 + d->slice_start_s * pps, xend = wx + 6 + d->slice_end_s * pps;
-	const float played = ui->demo ? 0.44f : d->slice_start_s + (d->slice_end_s - d->slice_start_s) * 0.45f;
-	const float xe = wx + 6 + played * pps;
-	// Orange slice (selected region) then the cyan remainder.
-	cc_r_push_clip(wx, wy, xe - wx, wh);
-	w_wave_bars(wx + 6, wy + 8, ww - 12, wh - 16, 21, rgb(0xF4A050), 1.0f);
-	cc_r_pop_clip();
-	cc_r_push_clip(xe, wy, wx + ww - xe, wh);
-	w_wave_bars(wx + 6, wy + 8, ww - 12, wh - 16, 21, rgb(0x9CE4F4), 1.0f);
-	cc_r_pop_clip();
-	cc_r_rect(xs, wy + 2, 2, wh - 4, rgb(0xF4A050));
-	cc_r_rect(xe, wy + 2, 2, wh - 4, rgb(0xF4A050));
-	cc_r_rect(xend, wy + 2, 2, wh - 4, rgb(0x9CE4F4));
-	cc_r_rect(xs, wy + 2, xe - xs, wh - 4, rgba(0xF4A050, 0.10f));
 	char buf[64];
 	const bool slicer = ui->crate_focus == FOCUS_SLICER;
-	snprintf(buf, sizeof buf, "START: %.2fs", (double)d->slice_start_s);
-	ctl_label(xs + 4, 488, buf, slicer && ui->crate_ctl == CTL_START);
-	snprintf(buf, sizeof buf, "END: %.2fs", (double)d->slice_end_s);
-	ctl_label(xend + 6, 488, buf, slicer && ui->crate_ctl == CTL_END);
-	snprintf(buf, sizeof buf, "PITCH: %+dst", (int)d->slice_pitch);
+	if (ui->demo) {
+		slicer_demo(ui, d, wx, wy, ww, wh);
+	} else {
+		slicer_live(ui, wx, wy, ww, wh);
+	}
+	const bool ready = cc_crate_lab_ready();
+	const cc_chop_lab_t *lab = cc_crate_lab();
+	if (ui->demo)
+		snprintf(buf, sizeof buf, "PITCH: %+dst", (int)d->slice_pitch);
+	else
+		snprintf(buf, sizeof buf, "PITCH: %+dst", ready ? (int)lab->pitch : 0);
 	ctl_label(677, 563, buf, slicer && ui->crate_ctl == CTL_PITCH);
-	snprintf(buf, sizeof buf, "SAMPLE RATE: %.1fkHz (SWAPPED BIG-ENDIAN)", (double)d->sample_rate_khz);
+	if (ui->demo)
+		snprintf(buf, sizeof buf, "SAMPLE RATE: %.1fkHz (SWAPPED BIG-ENDIAN)", (double)d->sample_rate_khz);
+	else if (ready && lab->rate)
+		snprintf(buf, sizeof buf, "SAMPLE RATE: %.1fkHz %s", (double)lab->rate / 1000.0, lab->channels == 1 ? "MONO" : "STEREO");
+	else
+		snprintf(buf, sizeof buf, "SAMPLE RATE: --");
 	cc_txt_al(CC_FONT_M13, 1177, 563, rgb(0xF4F4F0), CC_ALIGN_RIGHT, buf);
 	w_button(670, 583, 120, 24, 5, "TRIM", CC_FONT_M14, slicer && ui->crate_ctl == CTL_TRIM);
 	const bool loop = cc_crate_lab_ready() && cc_crate_lab()->loop;
@@ -429,4 +571,20 @@ void scr_crate_draw(const cc_ui_t *ui, bool content_only)
 		cc_track_info[ui->cursor_track % CC_TRACKS].label + 4);
 	w_button(930, 583, 255, 24, 5, buf, CC_FONT_M14, slicer && ui->crate_ctl == CTL_ASSIGN);
 	(void)t;
+}
+
+// RS on the Crate Digger ("Play Track"): auditions the lab's sample once one is loaded.
+bool crate_rs_preview(cc_ui_t *ui)
+{
+	if (ui->view != CC_VIEW_CRATE_DIGGER || !cc_crate_lab_ready())
+		return false;
+	char msg[96];
+	if (cc_crate_busy())
+		snprintf(msg, sizeof msg, "Busy - the Chop Lab is still decoding");
+	else if (cc_crate_preview())
+		snprintf(msg, sizeof msg, "Preview: %s", cc_crate_lab()->name);
+	else
+		snprintf(msg, sizeof msg, "Couldn't preview the sample");
+	ui_set_status(ui, msg);
+	return true;
 }

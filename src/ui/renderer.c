@@ -59,6 +59,9 @@ static cc_r_recording_t *g_rec;
 
 static void backend_flush(const cc_vertex_t *vertices, uint32_t count, const uint16_t *indices, uint32_t index_count);
 static void backend_scissor(const float clip[4]);
+// The frame's GPU region is full: waits until the GPU has drawn everything flushed so far this frame,
+// so the region can be written again from its start (nothing is ever dropped for lack of room).
+static void backend_wrap(void);
 
 static inline void emit(float x, float y, float u, float v, cc_color_t c)
 {
@@ -150,8 +153,14 @@ static bool reserve(uint32_t vertices, uint32_t indices)
 		cc_r_flush();
 	if (g_frame_vertices + g_batch_count + vertices > CC_R_MAX_VERTICES ||
 		g_frame_indices + g_index_count + indices > CC_R_MAX_INDICES) {
-		g_stats.overflows++;
-		return false;
+		// The frame's region is full. Draw what is batched, let the GPU catch up with it and start
+		// over at the region's beginning: a heavy frame costs a short stall, never missing geometry
+		// (before, everything drawn after the cap - modals, the footer, the vault - vanished).
+		cc_r_flush();
+		backend_wrap();
+		g_frame_vertices = 0;
+		g_frame_indices = 0;
+		g_stats.wraps++;
 	}
 	return true;
 }
@@ -1418,6 +1427,9 @@ void cc_r_begin_frame(uint32_t width, uint32_t height)
 			CC_LOG_STATUS("render", "xsdk_gpu_wait (vertex region)", status);
 	}
 	xsdk_gpu_set_target(width, height);
+	// The full-screen clip, explicitly: a resolve or xsdk_text_draw since the last frame may have left
+	// another scissor behind, and every primitive of the frame would be cut to it.
+	backend_scissor(g_clip[0]);
 }
 
 void cc_r_end_frame(void)
@@ -1457,11 +1469,19 @@ static void backend_flush(const cc_vertex_t *vertices, uint32_t count, const uin
 	xsdk_gpu_set_blend(&g_blend);
 	xsdk_gpu_set_depth_stencil(&g_depth);
 	xsdk_gpu_set_raster(&g_raster);
+	backend_scissor(g_clip[g_clip_depth]); // the scissor is state too
 	xsdk_gpu_set_vertices(0, address, count * VERTEX_BYTES);
 	xsdk_gpu_draw_indexed(XSDK_PRIMITIVE_TRIANGLE_LIST, index_address, index_count, false);
 	const uint64_t ticks = cc_perf_now() - t0;
 	g_upload_ticks += ticks;
 	cc_perf_add(CC_PERF_GPU, ticks);
+}
+
+static void backend_wrap(void)
+{
+	const NTSTATUS status = xsdk_gpu_wait(xsdk_gpu_fence(), FENCE_TIMEOUT_MS);
+	if (!NT_SUCCESS(status))
+		CC_LOG_STATUS("render", "xsdk_gpu_wait (region wrap)", status);
 }
 
 uint64_t cc_r_upload_us(void)
@@ -1534,6 +1554,10 @@ uint64_t cc_r_upload_us(void)
 static void backend_scissor(const float clip[4])
 {
 	CC_UNUSED(clip);
+}
+
+static void backend_wrap(void)
+{
 }
 
 #endif

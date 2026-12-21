@@ -155,12 +155,18 @@ static void local_actions(cc_ui_t *ui, const cc_pad_state_t *pad, uint32_t sel)
 		}
 	}
 	if (cc_pad_pressed(pad, CC_BTN_X)) {
-		if (e)
-			cc_storage_select_path(e->path);
-		snprintf(msg, sizeof msg, "%s audio sent to Crate Digger", t.title);
-		ui_set_status(ui, msg);
-		ui->vault_open = false;
-		ui_switch_view(ui, CC_VIEW_CRATE_DIGGER, CC_TRANS_SLIDE);
+		if (e && cc_storage_select_path(e->path)) {
+			snprintf(msg, sizeof msg, "%s audio sent to Crate Digger", e->title);
+			ui_set_status(ui, msg);
+			ui->vault_open = false;
+			ui_switch_view(ui, CC_VIEW_CRATE_DIGGER, CC_TRANS_SLIDE);
+		} else if (e) {
+			snprintf(msg, sizeof msg, "Can't open %s in the Crate Digger right now (busy)", e->title);
+			ui_set_status(ui, msg);
+		} else {
+			snprintf(msg, sizeof msg, "Nothing to send: %s is a placeholder (scan storage first)", t.title);
+			ui_set_status(ui, msg);
+		}
 	}
 	if (cc_pad_pressed(pad, CC_BTN_Y)) {
 		if (e) {
@@ -209,13 +215,13 @@ void vault_input(cc_ui_t *ui, const cc_pad_state_t *pad)
 	if (n == 0)
 		return;
 	uint32_t sel = ui->vault_sel < n ? ui->vault_sel : n - 1;
-	if (cc_pad_pressed(pad, CC_BTN_DPAD_RIGHT) && sel % VAULT_COLS == 0 && sel + 1 < n)
+	if ((pad->repeat & CC_BTN_DPAD_RIGHT) && sel % VAULT_COLS == 0 && sel + 1 < n)
 		sel++;
-	if (cc_pad_pressed(pad, CC_BTN_DPAD_LEFT) && sel % VAULT_COLS == 1)
+	if ((pad->repeat & CC_BTN_DPAD_LEFT) && sel % VAULT_COLS == 1)
 		sel--;
-	if (cc_pad_pressed(pad, CC_BTN_DPAD_DOWN) && sel + VAULT_COLS < n)
+	if ((pad->repeat & CC_BTN_DPAD_DOWN) && sel + VAULT_COLS < n)
 		sel += VAULT_COLS;
-	if (cc_pad_pressed(pad, CC_BTN_DPAD_UP) && sel >= VAULT_COLS)
+	if ((pad->repeat & CC_BTN_DPAD_UP) && sel >= VAULT_COLS)
 		sel -= VAULT_COLS;
 	ui->vault_sel = sel;
 	// Keep the selected row among the fully visible ones.
@@ -368,6 +374,9 @@ static void header(const cc_ui_t *ui, const cc_ui_rip_t *rip)
 		snprintf(ext, sizeof ext, "BACKGROUND EXTRACTION ACTIVE: %u%%", (unsigned)pct);
 	else
 		snprintf(ext, sizeof ext, "BACKGROUND EXTRACTION IDLE");
+	// The online scraper (GameTDB / Discogs) is not in this build: art is local (cover.jpg beside a
+	// title, meta.json overrides). The reference renders keep their SYNCED strip.
+	const char *art = ui->demo ? "GAME TDB / DISCOGS SYNCED [ONLINE]" : "COVER ART: LOCAL ONLY (SCRAPER OFFLINE)";
 	if (ui->vault_net && !pv->online)
 		snprintf(strip, sizeof strip, "NETWORK PEERS: OFFLINE  \xE2\x80\xA2  SHARING: %s  \xE2\x80\xA2  %s",
 			cc_ui_peers()->share_enabled() ? "ON" : "OFF", ext);
@@ -377,14 +386,14 @@ static void header(const cc_ui_t *ui, const cc_ui_rip_t *rip)
 			cc_ui_peers()->share_enabled() ? "ON" : "OFF", ext);
 	else if (rip->active)
 		snprintf(strip, sizeof strip,
-			"SOURCE: %s  \xE2\x80\xA2  TOTAL TITLES: %u  \xE2\x80\xA2  GAME TDB / DISCOGS SYNCED [ONLINE]  \xE2\x80\xA2  "
+			"SOURCE: %s  \xE2\x80\xA2  TOTAL TITLES: %u  \xE2\x80\xA2  %s  \xE2\x80\xA2  "
 			"BACKGROUND EXTRACTION ACTIVE: %u%%",
-			data->vault_source, (unsigned)data->vault_total, (unsigned)pct);
+			data->vault_source, (unsigned)data->vault_total, art, (unsigned)pct);
 	else
 		snprintf(strip, sizeof strip,
-			"SOURCE: %s  \xE2\x80\xA2  TOTAL TITLES: %u  \xE2\x80\xA2  GAME TDB / DISCOGS SYNCED [ONLINE]  \xE2\x80\xA2  "
+			"SOURCE: %s  \xE2\x80\xA2  TOTAL TITLES: %u  \xE2\x80\xA2  %s  \xE2\x80\xA2  "
 			"BACKGROUND EXTRACTION IDLE",
-			data->vault_source, (unsigned)data->vault_total);
+			data->vault_source, (unsigned)data->vault_total, art);
 	cc_text_style_t st = cc_text_style(CC_FONT_R15, ui_tc(0x161C20, 1.0f, 0xE6ECF0, 1.0f));
 	st.tracking = -0.35f;
 	st.shadow = ui_tc(0xFFFFFF, 0.6f, 0x000000, 0.4f);

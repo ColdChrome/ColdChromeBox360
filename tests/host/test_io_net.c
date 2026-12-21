@@ -90,6 +90,13 @@ static void test_beacon(void)
 	pkt[0] = 'C';
 	pkt[4] = 2; // a future protocol version is ignored
 	EXPECT(!cc_peer_beacon_decode(pkt, sizeof pkt, &d));
+	// Flags byte 5, bit 0: the sender's "Share My Library" switch (sent even when off).
+	b.sharing = true;
+	cc_peer_beacon_encode(&b, pkt);
+	EXPECT(pkt[5] == 1 && cc_peer_beacon_decode(pkt, sizeof pkt, &d) && d.sharing);
+	b.sharing = false;
+	cc_peer_beacon_encode(&b, pkt);
+	EXPECT(pkt[5] == 0 && cc_peer_beacon_decode(pkt, sizeof pkt, &d) && !d.sharing);
 }
 
 // --- Range ---------------------------------------------------------------------------------------
@@ -685,6 +692,64 @@ done:
 	EXPECT(!cc_peer_running());
 }
 
+// Network not up at boot: cc_peer_init starts the threads anyway, reports "retrying", and the
+// service comes up by itself once the network does; calling init again while retrying is safe.
+static bool peer_view_online(void)
+{
+	static cc_peer_view_t v;
+	cc_peer_view(&v);
+	return v.online;
+}
+
+static void test_peer_retry(void)
+{
+	cc_peer_config_t cfg = { 0 };
+	cfg.beacon = false;
+	cfg.settings_path = "hdd:\\ColdChromeBox360\\peers_retry.cfg";
+	cfg.save_root = "hdd:\\Saved";
+	cfg.retry_ms = 50;
+	cfg.port = 36161;
+	cc_peer_simulate_offline(true);
+	EXPECT(!cc_peer_init(&cfg));
+	EXPECT(cc_peer_running()); // threads up, retrying
+	static cc_peer_view_t v;
+	cc_peer_view(&v);
+	EXPECT(!v.online && v.retrying && !v.sharing);
+	cc_thread_sleep_ms(120); // a few failed retries
+	EXPECT(!peer_view_online());
+	// Init again while retrying: restarts cleanly with the new configuration, still retrying.
+	cfg.port = 36162;
+	EXPECT(!cc_peer_init(&cfg) && cc_peer_running());
+	// The network comes up: within a few retry periods the service is reachable.
+	cc_peer_simulate_offline(false);
+	bool up = false;
+	for (int i = 0; i < 100 && !up; i++) {
+		cc_thread_sleep_ms(20);
+		up = peer_view_online();
+	}
+	EXPECT(up);
+	cc_peer_view(&v);
+	EXPECT(v.online && !v.retrying && !v.sharing); // master share stays OFF by default
+	EXPECT(cc_peer_init(&cfg)); // already up: a no-op that says so
+	// The server really listens: a manual peer pointed at ourselves gets online.
+	char addr[32];
+	snprintf(addr, sizeof addr, "127.0.0.1:%u", (unsigned)cfg.port);
+	EXPECT(cc_peer_add_manual(addr));
+	bool seen = false;
+	for (int i = 0; i < 250 && !seen; i++) {
+		cc_thread_sleep_ms(20);
+		cc_peer_tick();
+		cc_peer_view(&v);
+		seen = v.peer_count == 1 && v.peers[0].state == CC_PEER_ST_ONLINE;
+	}
+	EXPECT(seen);
+	EXPECT(seen && !v.peers[0].sharing); // it advertises itself with sharing off
+	cc_peer_remove_manual(v.peers[0].slot);
+	cc_peer_shutdown();
+	EXPECT(!cc_peer_running());
+	cc_vfs_remove("hdd:\\ColdChromeBox360\\peers_retry.cfg");
+}
+
 // --- MIDI over UDP -------------------------------------------------------------------------------
 static void test_midi_parser(void)
 {
@@ -799,6 +864,7 @@ void test_suite_io_net(void)
 	RUN(test_library_json);
 	RUN(test_ip);
 	RUN(test_end_to_end);
+	RUN(test_peer_retry);
 	RUN(test_midi_parser);
 	RUN(test_midi_clock);
 	RUN(test_midi_udp_loopback);

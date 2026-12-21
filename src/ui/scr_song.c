@@ -11,6 +11,7 @@
 #include "../storage/crate_digger.h"
 #include "../storage/disc_ripper.h"
 #include "../storage/movie_player.h"
+#include "../storage/peer_media.h"
 #include "../storage/sample_mem.h"
 #include "ui_internal.h"
 
@@ -109,6 +110,139 @@ static void net_input(cc_ui_t *ui, const cc_pad_state_t *pad)
 		ui_peer_save(ui, r);
 }
 
+
+// --- Song Player actions ----------------------------------------------------------------------------
+
+// A on the playlist: a DVD's VIDEO_TS / .VOB opens the movie sampler, a .wav plays (and loads into
+// the Chop Lab), a ripped folder opens in the Crate Digger; anything else plays / pauses the groove.
+static void song_play_entry(cc_ui_t *ui, const cc_disc_info_t *disc, const cc_disc_entry_t *e)
+{
+	const cc_ui_peer_source_t *src = cc_ui_peers();
+	char path[CC_PATH_MAX], msg[160];
+	if (src->remote_playing()) {
+		src->stop_remote();
+		ui_set_status(ui, "Playback stopped");
+		return;
+	}
+	if (!e) {
+		ui_play_toggle(ui);
+		return;
+	}
+	const char *root = disc->mounted ? "dvd:\\" : CC_RIP_DEFAULT_DEST;
+	cc_path_join(path, sizeof path, root, e->name);
+	if (disc->mounted && (cc_str_ieq(e->name, "VIDEO_TS") || cc_path_has_ext(e->name, ".vob"))) {
+		if (e->is_dir)
+			cc_path_join(path, sizeof path, "dvd:\\VIDEO_TS", "VTS_01_1.VOB");
+		ui_open_movie(ui, path, disc->label[0] ? disc->label : "DVD");
+	} else if (!e->is_dir && cc_path_has_ext(e->name, ".wav")) {
+		if (cc_storage_play_media(path, e->name)) {
+			(void)cc_crate_load_path_named(path, 0, e->name); // the Chop Lab follows the playing track
+			snprintf(msg, sizeof msg, "Playing %s  (B: Stop)", e->name);
+		} else {
+			snprintf(msg, sizeof msg, "Can't play %s", e->name);
+		}
+		ui_set_status(ui, msg);
+	} else if (e->is_dir) {
+		if (cc_crate_browse(path)) {
+			snprintf(msg, sizeof msg, "Opened %s in the Crate Digger", e->name);
+			ui_switch_view(ui, CC_VIEW_CRATE_DIGGER, CC_TRANS_SWEEP);
+			ui->crate_focus = 1;
+			ui->crate_file = 0;
+		} else {
+			snprintf(msg, sizeof msg, "Can't open %s right now (busy)", e->name);
+		}
+		ui_set_status(ui, msg);
+	} else {
+		snprintf(msg, sizeof msg, "Can't play %s here (WAV only in this build)", e->name);
+		ui_set_status(ui, msg);
+	}
+}
+
+static bool lab_usable(cc_ui_t *ui, const char *what)
+{
+	char msg[128];
+	if (!cc_crate_lab_ready()) {
+		snprintf(msg, sizeof msg, "%s: no sample in the Chop Lab - A on a .wav here or in the Crate Digger", what);
+		ui_set_status(ui, msg);
+		return false;
+	}
+	if (cc_crate_busy()) {
+		snprintf(msg, sizeof msg, "%s: busy - the Chop Lab is still working", what);
+		ui_set_status(ui, msg);
+		return false;
+	}
+	return true;
+}
+
+// The region chopping works over (the sample's trim when the first chop happened).
+static const int16_t *g_chop_src;
+static uint32_t g_chop_lo, g_chop_hi;
+
+// Y: Chop & Slice, alternating transient detection and the 16th-note grid.
+static void lab_chop(cc_ui_t *ui)
+{
+	if (!lab_usable(ui, "Chop & Slice"))
+		return;
+	cc_chop_lab_t *lab = cc_crate_lab();
+	if (g_chop_src != lab->src || lab->slice_count == 0) {
+		g_chop_src = lab->src;
+		g_chop_lo = lab->start;
+		g_chop_hi = lab->end;
+	}
+	cc_lab_set_region(lab, g_chop_lo, g_chop_hi);
+	char msg[128];
+	uint32_t n;
+	if (ui->chop_mode % 2 == 0) {
+		n = cc_lab_chop_transients(lab, 0.5f);
+		snprintf(msg, sizeof msg, n ? "Chop & Slice: %u transient slices (D-pad: pick, RS: preview)" : "Chop & Slice: no transients found",
+			(unsigned)n);
+	} else {
+		n = cc_lab_chop_grid(lab, 0.0f, 16, true);
+		snprintf(msg, sizeof msg, n ? "Chop & Slice: %u slices on the 16th grid (D-pad: pick, RS: preview)" : "Chop & Slice: region too short",
+			(unsigned)n);
+	}
+	ui->chop_mode++;
+	if (n)
+		cc_lab_select_slice(lab, 0);
+	ui_set_status(ui, msg);
+}
+
+static void lab_pick(cc_ui_t *ui, int dir)
+{
+	if (!cc_crate_lab_ready() || cc_crate_busy())
+		return;
+	cc_chop_lab_t *lab = cc_crate_lab();
+	if (!lab->slice_count) {
+		ui_set_status(ui, "No slices yet: Y Chop & Slice");
+		return;
+	}
+	const uint32_t n = lab->slice_count;
+	cc_lab_select_slice(lab, (lab->selected + n + (uint32_t)(dir > 0 ? 1 : n - 1)) % n);
+	char msg[64];
+	snprintf(msg, sizeof msg, "Chop %u of %u selected", (unsigned)(lab->selected + 1), (unsigned)n);
+	ui_set_status(ui, msg);
+}
+
+// LT / RT: the stretch target in 1 BPM steps (the first press starts from the song's tempo).
+static void lab_stretch_step(cc_ui_t *ui, int dir)
+{
+	if (!lab_usable(ui, "Time Stretch"))
+		return;
+	if (ui->stretch_bpm < 40.0f)
+		ui->stretch_bpm = (float)(int)(ui->song.bpm + 0.5f);
+	else
+		ui->stretch_bpm += (float)dir;
+	ui->stretch_bpm = ui->stretch_bpm < 40.0f ? 40.0f : ui->stretch_bpm > 300.0f ? 300.0f : ui->stretch_bpm;
+	ui->stretch_due = 0.6f;
+	const cc_chop_lab_t *lab = cc_crate_lab();
+	char msg[96];
+	if (lab->source_bpm > 1.0f)
+		snprintf(msg, sizeof msg, "Time Stretch: %.0f BPM -> %.0f BPM", (double)lab->source_bpm, (double)ui->stretch_bpm);
+	else
+		snprintf(msg, sizeof msg, "Time Stretch target: %.0f BPM", (double)ui->stretch_bpm);
+	ui_set_status(ui, msg);
+}
+
 void song_input(cc_ui_t *ui, const cc_pad_state_t *pad)
 {
 	// LS: the rip panel switches between the disc / playlist and the NETWORK PEERS' shared music.
@@ -134,29 +268,47 @@ void song_input(cc_ui_t *ui, const cc_pad_state_t *pad)
 		ui->song_track = (ui->song_track + n - 1) % n;
 	const cc_disc_info_t *disc = cc_ripper_disc();
 	const uint32_t sel = ui->song_track % n;
-	const cc_disc_entry_t *e = disc->mounted && sel < disc->entry_count && sel < CC_RIP_LISTED ? &disc->entries[sel] : NULL;
+	const cc_disc_entry_t *e = sel < disc->entry_count && sel < CC_RIP_LISTED && d->cd_track_count ? &disc->entries[sel] : NULL;
 	char msg[160];
-	if (cc_pad_pressed(pad, CC_BTN_A)) {
-		// A DVD's VIDEO_TS folder or a .VOB opens the Trigger-Reverse Movie Sampler; else play / pause.
-		if (e && (cc_str_ieq(e->name, "VIDEO_TS") || cc_path_has_ext(e->name, ".vob"))) {
-			char path[CC_PATH_MAX];
-			if (e->is_dir)
-				cc_path_join(path, sizeof path, "dvd:\\VIDEO_TS", "VTS_01_1.VOB");
-			else
-				cc_path_join(path, sizeof path, "dvd:\\", e->name);
-			ui_open_movie(ui, path, disc->label[0] ? disc->label : "DVD");
+	if (cc_pad_pressed(pad, CC_BTN_A))
+		song_play_entry(ui, disc, e);
+	// Chop Lab: D-pad left / right pick a slice, Y chops, LT / RT set the time-stretch target.
+	if (pad->repeat & CC_BTN_DPAD_RIGHT)
+		lab_pick(ui, +1);
+	if (pad->repeat & CC_BTN_DPAD_LEFT)
+		lab_pick(ui, -1);
+	if (cc_pad_pressed(pad, CC_BTN_Y))
+		lab_chop(ui);
+	if (cc_pad_pressed(pad, CC_BTN_RT))
+		lab_stretch_step(ui, +1);
+	if (cc_pad_pressed(pad, CC_BTN_LT))
+		lab_stretch_step(ui, -1);
+	// X: a tap rips the selected entry, a hold (0.6 s) the entire disc.
+	const float dt = ui->frame_dt > 0.0f && ui->frame_dt < 0.1f ? ui->frame_dt : 0.0f;
+	bool rip_whole = false, rip_one = false;
+	if (pad->buttons & CC_BTN_X) {
+		if (cc_pad_pressed(pad, CC_BTN_X)) {
+			ui->song_x_held = 0.0f;
+			ui->song_x_fired = false;
 		} else {
-			ui_play_toggle(ui);
+			ui->song_x_held += dt;
 		}
+		if (!ui->song_x_fired && ui->song_x_held >= 0.6f) {
+			ui->song_x_fired = true;
+			rip_whole = true;
+		}
+	} else if (ui->song_x_held >= 0.0f) {
+		if (!ui->song_x_fired)
+			rip_one = true;
+		ui->song_x_held = -1.0f;
 	}
-	if (cc_pad_pressed(pad, CC_BTN_X) || cc_pad_pressed(pad, CC_BTN_Y)) {
-		const bool whole = cc_pad_pressed(pad, CC_BTN_Y);
+	if (rip_one || rip_whole) {
 		if (cc_ripper_active()) {
 			ui_set_status(ui, "A rip is running - Back: Pause / Cancel on the extraction card");
 		} else if (!disc->mounted) {
-			snprintf(msg, sizeof msg, "Nothing to rip: %s", disc->reason[0] ? disc->reason : "no mountable disc in the drive");
+			snprintf(msg, sizeof msg, "Nothing to rip: no disc in the tray (Audio CDs need raw drive access, not in this build)");
 			ui_set_status(ui, msg);
-		} else if (!whole && e && e->is_dir) {
+		} else if (rip_one && e && e->is_dir) {
 			char src[CC_PATH_MAX];
 			cc_path_join(src, sizeof src, "dvd:\\", e->name);
 			const bool ok = cc_ripper_start_folder(src, CC_RIP_DEFAULT_DEST, e->name, disc->kind_name);
@@ -165,28 +317,57 @@ void song_input(cc_ui_t *ui, const cc_pad_state_t *pad)
 		} else {
 			// Single files rip with their disc (file-level copy of the whole disc).
 			const bool ok = cc_ripper_start_disc(CC_RIP_DEFAULT_DEST);
-			snprintf(msg, sizeof msg, ok ? "Ripping %s to HDD1:\\Samples\\Ripped\\" : "Couldn't start ripping %s",
+			snprintf(msg, sizeof msg, ok ? "Ripping entire disc %s to HDD1:\\Samples\\Ripped\\" : "Couldn't start ripping %s",
 				disc->label[0] ? disc->label : "disc");
 			ui_set_status(ui, msg);
 		}
 	}
 }
 
+bool song_rs_preview(cc_ui_t *ui)
+{
+	if (ui->view != CC_VIEW_SONG_PLAYER || ui->movie_mode || ui->song_net || !cc_crate_lab_ready())
+		return false;
+	char msg[128];
+	if (cc_crate_busy()) {
+		ui_set_status(ui, "Busy - the Chop Lab is still working");
+	} else if (cc_crate_preview()) {
+		const cc_chop_lab_t *lab = cc_crate_lab();
+		if (lab->slice_count)
+			snprintf(msg, sizeof msg, "Preview Chop %u of %u: %s", (unsigned)(lab->selected + 1), (unsigned)lab->slice_count, lab->name);
+		else
+			snprintf(msg, sizeof msg, "Preview: %s", lab->name);
+		ui_set_status(ui, msg);
+	} else {
+		ui_set_status(ui, "Couldn't preview the chop");
+	}
+	return true;
+}
+
 void song_update(cc_ui_t *ui, float dt)
 {
-	if (!ui->movie_mode || cc_movie_busy())
-		return;
-	// The scrub engine moves its playhead as it renders; there is no engine input for it yet, so
-	// render (and discard) the frame's worth to keep the position and the display live.
-	cc_movie_t *m = cc_movie();
-	if (!m->frames)
-		return;
-	static int16_t scratch[2 * 1024];
-	uint32_t want = (uint32_t)(dt * 48000.0f);
-	while (want) {
-		const uint32_t k = want > 1024 ? 1024 : want;
-		cc_movie_render(m, scratch, k, 48000);
-		want -= k;
+	// The movie sampler's scrub audio is rendered by storage (cc_storage_movie_monitor) into the
+	// engine's stream input while the sampler is on screen.
+	static bool monitoring;
+	const bool want = ui->movie_mode && ui->view == CC_VIEW_SONG_PLAYER && !ui->demo;
+	if (want != monitoring) {
+		monitoring = want;
+		cc_storage_movie_monitor(want);
+	}
+	// Time stretch: rendered on the worker once the target stops changing.
+	if (ui->stretch_due > 0.0f) {
+		ui->stretch_due -= dt;
+		if (ui->stretch_due <= 0.0f) {
+			if (cc_crate_busy()) {
+				ui->stretch_due = 0.1f; // try again next frames
+			} else {
+				char msg[128];
+				const bool ok = cc_crate_stretch(ui->stretch_bpm);
+				snprintf(msg, sizeof msg, ok ? "Time Stretch: rendering %.0f BPM (pitch-locked)" : "Time Stretch to %.0f BPM failed (region too long)",
+					(double)ui->stretch_bpm);
+				ui_set_status(ui, msg);
+			}
+		}
 	}
 }
 
@@ -318,6 +499,96 @@ static void movie_panel(const cc_ui_t *ui)
 	info_pair(780, 627, "SLICE ASSIGN:", buf);
 }
 
+
+// TIME STRETCH & CHOP LAB, live: the Chop Lab's sample (cc_crate_lab), its slices over the real
+// waveform, the stretch target and the lab's settings. Same layout as the reference.
+static void lab_panel(const cc_ui_t *ui)
+{
+	const cc_color_t sh = rgba(0x000000, 0.5f);
+	const bool ready = cc_crate_lab_ready();
+	const cc_chop_lab_t *lab = cc_crate_lab();
+	char buf[128];
+	cc_r_rect(767, 419, 443, 24, rgba(0x1A2228, 0.55f));
+	cc_r_push_clip(767, 419, 443, 24);
+	if (cc_crate_busy() && !ready)
+		cc_txt_sh(CC_FONT_M14, 783, 429, rgb(0xF0F4F6), sh, "LOADING SAMPLE...");
+	else
+		cc_txt_sh(CC_FONT_M14, 783, 429, rgb(0xF0F4F6), sh, ready && lab->name[0] ? lab->name : "NO SAMPLE LOADED");
+	cc_r_pop_clip();
+	const float cx0 = 779, cy0 = 446, cw = 417, chh = 83;
+	cc_r_rrect(cx0, cy0, cw, chh, 4, rgb(0x34505C), rgb(0x22343E));
+	const ui_wave_t *wv = ready ? ui_lab_wave(true, 208) : NULL;
+	if (!wv) {
+		// Empty state: what to do, inside the strip.
+		w_icon(CC_ICON_WAVE, cx0 + cw * 0.5f - 13, cy0 + 10, 26, rgba(0xA8D4E2, 0.8f));
+		cc_txt_al(CC_FONT_M14, cx0 + cw * 0.5f, cy0 + 42, rgb(0xE6F2F6), CC_ALIGN_CENTER,
+			cc_crate_busy() ? "Decoding..." : "A on a .wav in the playlist or the Crate Digger");
+		cc_txt_al(CC_FONT_R13, cx0 + cw * 0.5f, cy0 + 62, rgb(0x9AB2BE), CC_ALIGN_CENTER, "loads it here for Chop & Slice");
+	} else {
+		cc_r_push_clip(cx0, cy0, cw, chh);
+		const uint32_t n = lab->slice_count;
+		if (n) {
+			// Slices as segments with CHOP n tabs; the selected one lit.
+			for (uint32_t i = 0; i < n; i++) {
+				const uint32_t a = lab->slices[i], b = i + 1 < n ? lab->slices[i + 1] : (g_chop_hi > a ? g_chop_hi : lab->src_frames);
+				const float sx = ui_wave_x(wv, cx0, cw, a), ex = ui_wave_x(wv, cx0, cw, b);
+				const bool sel = i == lab->selected;
+				cc_r_rect(sx, cy0, ex - sx - 1, chh, sel ? rgba(0x6AAABE, 0.55f) : rgba(0x2E4652, 0.6f));
+				if (ex - sx > 3.0f)
+					cc_r_rect(sx, cy0, ex - sx - 1, 14, sel ? rgba(0xBEE6F2, 0.9f) : rgba(0x9AB2BE, 0.55f));
+				cc_r_tri(sx, cy0, rgb(0xFFFFFF), sx + 6, cy0, rgb(0xFFFFFF), sx, cy0 + 6, rgb(0xFFFFFF));
+				snprintf(buf, sizeof buf, "CHOP %u", (unsigned)(i + 1));
+				if (ex - sx > cc_text_width(CC_FONT_M12, 0, buf) + 10)
+					cc_txt(CC_FONT_M12, sx + 6, cy0 + 3, sel ? rgb(0x10202A) : rgb(0xF4F7F9), buf);
+			}
+			ui_wave_draw(wv, cx0 + 2, cy0 + 18, cw - 4, chh - 22, rgb(0xA8D4E2), 1.0f);
+		} else {
+			// Not chopped yet: the region (trim) lit over the whole sample.
+			const float sx = ui_wave_x(wv, cx0, cw, lab->start), ex = ui_wave_x(wv, cx0, cw, lab->end);
+			cc_r_rect(sx, cy0, ex - sx, chh, rgba(0x6AAABE, 0.30f));
+			ui_wave_draw(wv, cx0 + 2, cy0 + 6, cw - 4, chh - 12, rgb(0xA8D4E2), 1.0f);
+		}
+		cc_r_pop_clip();
+	}
+	cc_r_rrect_stroke(cx0, cy0, cw, chh, 4, 1.0f, rgba(0x0A1418, 0.8f));
+
+	const float src_bpm = ready ? lab->source_bpm : 0.0f;
+	const float target = ui->stretch_bpm >= 40.0f ? ui->stretch_bpm : (ready ? lab->target_bpm : 0.0f);
+	if (!ready)
+		snprintf(buf, sizeof buf, "-- (LT / RT set a target BPM)");
+	else if (target >= 40.0f && src_bpm > 1.0f)
+		snprintf(buf, sizeof buf, "%.0f BPM \xE2\x86\x92 %.0f BPM (WSOLA ENGINE)%s", (double)src_bpm, (double)target,
+			ui->stretch_due > 0.0f || cc_crate_busy() ? "..." : "");
+	else if (target >= 40.0f)
+		snprintf(buf, sizeof buf, "\xE2\x86\x92 %.0f BPM (WSOLA ENGINE)", (double)target);
+	else if (src_bpm > 1.0f)
+		snprintf(buf, sizeof buf, "%.0f BPM (LT / RT: target)", (double)src_bpm);
+	else
+		snprintf(buf, sizeof buf, "OFF (LT / RT: target BPM)");
+	cc_r_push_clip(767, 530, 443, 22);
+	info_pair(780, 541, "TIME STRETCH:", buf);
+	cc_r_pop_clip();
+	info_pair(780, 562, "ALGORITHM:", "GRAIN / PITCH-LOCK");
+	snprintf(buf, sizeof buf, "%+d.0 st", ready ? (int)lab->pitch : 0);
+	info_pair(780, 584, "PITCH:", buf);
+	if (!ready || !lab->slice_count)
+		snprintf(buf, sizeof buf, "%s", ui->chop_mode % 2 ? "GRID (16th) NEXT" : "TRANSIENT NEXT");
+	else
+		snprintf(buf, sizeof buf, "%s (%u)", ui->chop_mode % 2 ? "TRANSIENT" : "GRID (16th)", (unsigned)lab->slice_count);
+	info_pair(780, 605, "CHOP MODE:", buf);
+	snprintf(buf, sizeof buf, "TRACK %02u", (unsigned)(ui->cursor_track % CC_TRACKS + 1));
+	info_pair(780, 627, "SLICE ASSIGN:", buf);
+	const float ratio = ready && lab->work_valid && lab->end > lab->start ? (float)lab->work_frames / (float)(lab->end - lab->start)
+		: (src_bpm > 1.0f && target >= 40.0f ? src_bpm / target : 1.0f);
+	char r[24];
+	snprintf(r, sizeof r, "%.2fx", (double)ratio);
+	const float rw = cc_text_width(CC_FONT_B14, 0, r);
+	info_pair(1196 - rw - 4 - cc_text_width(CC_FONT_M14, 0, "STRETCH RATIO:"), 605, "STRETCH RATIO:", r);
+	snprintf(r, sizeof r, ready && lab->rate ? "%u Hz" : "-- Hz", (unsigned)(ready ? lab->rate : 0));
+	const float sw2 = cc_text_width(CC_FONT_B14, 0, r);
+	info_pair(1196 - sw2 - 4 - cc_text_width(CC_FONT_M14, 0, "SAMPLES:"), 627, "SAMPLES:", r);
+}
+
 void scr_song_draw(const cc_ui_t *ui, bool content_only)
 {
 	(void)content_only;
@@ -341,8 +612,17 @@ void scr_song_draw(const cc_ui_t *ui, bool content_only)
 	ui_label(CC_FONT_B18, 322, 400, "CD / DVD RIP & PLAYLIST");
 	ui_peer_toggle_hint(738, 409, false, "Disc & Playlist", false);
 	cc_r_rect(309, 419, 437, 26, rgba(0x1A2228, 0.55f));
-	cc_txt_sh(CC_FONT_M14, 322, 429, rgb(0xF0F4F6), rgba(0x000000, 0.5f), "Content from inserted disc or HDD folder:");
+	const cc_disc_info_t *disc = cc_ripper_disc();
+	cc_txt_sh(CC_FONT_M14, 322, 429, rgb(0xF0F4F6), rgba(0x000000, 0.5f),
+		ui->demo || disc->mounted ? "Content from inserted disc or HDD folder:" : "No disc in the tray - your rips on HDD1:");
 	cc_r_rect(309, 446, 437, 122, rgba(0x2A3640, 0.65f));
+	if (d->cd_track_count == 0) {
+		w_icon(CC_ICON_DISC, 527 - 14, 462, 28, rgba(0xC9D4DB, 0.9f));
+		cc_txt_al(CC_FONT_M16, 527, 498, rgb(0xF4F7F9), CC_ALIGN_CENTER,
+			disc->mounted ? "This disc has no files to list" : "Insert a DVD or data disc to rip it");
+		cc_txt_al(CC_FONT_R13, 527, 522, rgb(0x9AB2BE), CC_ALIGN_CENTER,
+			"Rips land in HDD1:\\Samples\\Ripped\\  -  LS: NETWORK PEERS music");
+	}
 	const uint32_t first = list_first(ui->song_track);
 	for (uint32_t i = first; i < d->cd_track_count && i < first + TRACK_ROWS; i++) {
 		const float y = 455 + (float)(i - first) * 21.5f;
@@ -359,15 +639,22 @@ void scr_song_draw(const cc_ui_t *ui, bool content_only)
 		if (tr->state == 0)
 			cc_txt(CC_FONT_M14, 344 + w, y, rgb(0x9AA8B2), "[RIP PENDING]");
 	}
-	snprintf(buf, sizeof buf, "RIP TO %s (%d%% Complete)", d->rip.dest, (int)(d->rip.progress * 100.0f + 0.5f));
+	if (ui->demo || d->rip.active || d->rip.progress > 0.0f)
+		snprintf(buf, sizeof buf, "RIP TO %s (%d%% Complete)", d->rip.dest, (int)(d->rip.progress * 100.0f + 0.5f));
+	else
+		snprintf(buf, sizeof buf, "RIP TO %s (Ready)", d->rip.dest);
 	cc_txt_sh(CC_FONT_M14, 322, 576, rgb(0xF4F7F9), rgba(0x000000, 0.5f), buf);
 	w_progress(322, 594, 378, 15, d->rip.progress, ui->time, true);
-	snprintf(buf, sizeof buf, "%.1fx", (double)d->rip.speed_x);
+	if (ui->demo || d->rip.active)
+		snprintf(buf, sizeof buf, "%.1fx", (double)d->rip.speed_x);
+	else
+		snprintf(buf, sizeof buf, "--");
 	cc_txt(CC_FONT_M14, 707, 596, rgb(0xF4F7F9), buf);
 	cc_r_rect(312, 617, 431, 1, rgba(0xFFFFFF, 0.25f));
 	float x = w_legend(322, 632, GLYPH_X, "Rip Selected Track", CC_FONT_M14, rgb(0xF4F7F9), rgba(0x000000, 0.5f));
 	cc_txt(CC_FONT_M14, x + 6, 627, rgb(0xC9D4DB), "/");
-	w_legend(x + 20, 632, GLYPH_Y, "Rip Entire Disc", CC_FONT_M14, rgb(0xF4F7F9), rgba(0x000000, 0.5f));
+	// Y is Chop & Slice (the footer's legend): the entire disc is a held X.
+	w_legend(x + 20, 632, GLYPH_X, "(Hold) Rip Entire Disc", CC_FONT_M14, rgb(0xF4F7F9), rgba(0x000000, 0.5f));
 	}
 
 	// Time stretch & chop lab (or the movie sampler).
@@ -377,6 +664,10 @@ void scr_song_draw(const cc_ui_t *ui, bool content_only)
 		return;
 	}
 	ui_label(CC_FONT_B18, 780, 400, "TIME STRETCH & CHOP LAB");
+	if (!ui->demo) {
+		lab_panel(ui);
+		return;
+	}
 	cc_r_rect(767, 419, 443, 24, rgba(0x1A2228, 0.55f));
 	cc_txt_sh(CC_FONT_M14, 783, 429, rgb(0xF0F4F6), rgba(0x000000, 0.5f), "Track 04 - Synth_Riff_92BPM.cda");
 	// Chop strip: five segments over one waveform, chop 1 selected.

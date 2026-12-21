@@ -798,6 +798,52 @@ static void test_engine_kits_and_mixer(void)
 	EXPECT(sp > 0.2f && sp < 0.3f);
 }
 
+
+// The song editing API (song.h) reaches the engine: switching the master / insert vibe or a master
+// macro through the setters changes what the engine renders, and NONE stays bit-transparent.
+static uint64_t render_hash(cc_song_t *s, uint32_t blocks)
+{
+	cc_engine_init(&g_e);
+	uint64_t h = 1469598103934665603ull;
+	for (uint32_t b = 0; b < blocks; b++) {
+		if (b == 0) {
+			cc_seq_event_t e = ev(0, CC_TRACK_SNARE, 38, 110);
+			cc_engine_queue_event(&g_e, &e);
+			e = ev(10, CC_TRACK_BASS, 45, 110);
+			cc_engine_queue_event(&g_e, &e);
+		}
+		cc_engine_render(&g_e, s, BLK, g_master, NULL);
+		for (int i = 0; i < 2 * BLK; i++)
+			h = (h ^ (uint16_t)g_master[i]) * 1099511628211ull;
+	}
+	return h;
+}
+
+static void test_engine_song_api(void)
+{
+	static cc_song_t s;
+	neutral_song(&s);
+	const uint64_t dry = render_hash(&s, 40);
+	EXPECT(render_hash(&s, 40) == dry); // deterministic
+	cc_song_set_master_vibe(&s, CC_VIBE_LOFI_TAPE);
+	const uint64_t tape = render_hash(&s, 40);
+	cc_song_set_master_vibe(&s, CC_VIBE_COLD_STERILE);
+	const uint64_t cold = render_hash(&s, 40);
+	EXPECT(tape != dry && cold != dry && tape != cold);
+	cc_song_set_master_vibe(&s, CC_VIBE_NONE);
+	EXPECT(render_hash(&s, 40) == dry);
+	EXPECT(cc_song_set_insert_vibe(&s, CC_TRACK_SNARE, CC_VIBE_LOFI_TAPE));
+	EXPECT(render_hash(&s, 40) != dry);
+	EXPECT(cc_song_set_insert_vibe(&s, CC_TRACK_SNARE, CC_VIBE_NONE));
+	EXPECT(render_hash(&s, 40) == dry);
+	cc_song_set_master_param(&s, CC_MASTER_VOLUME, 0.5f);
+	EXPECT(render_hash(&s, 40) != dry);
+	cc_song_set_master_param(&s, CC_MASTER_VOLUME, 1.0f);
+	const uint64_t dry_long = render_hash(&s, 120); // past the dotted-8th delay time
+	cc_song_set_master_param(&s, CC_MASTER_DELAY_MIX, 0.8f);
+	EXPECT(render_hash(&s, 120) != dry_long);
+}
+
 static void test_engine_transport(void)
 {
 	// The sequencer is seq_theory's; whatever it emits, playing the demo must stay finite and the
@@ -1067,6 +1113,7 @@ void test_suite_dsp_audio(void)
 	RUN(test_engine_test_tone_and_panic);
 	RUN(test_engine_kits_and_mixer);
 	RUN(test_engine_transport);
+	RUN(test_engine_song_api);
 	RUN(test_engine_arp_clock);
 	RUN(test_fuzz_no_nan_and_zero_heap);
 	RUN(test_cpu_budget);
