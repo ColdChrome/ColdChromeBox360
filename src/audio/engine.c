@@ -43,6 +43,7 @@ void cc_engine_init(cc_engine_t *e)
 	for (uint32_t t = 0; t < CC_TRACKS; t++)
 		cc_vibe_rack_init(&e->inserts[t]);
 	cc_vibe_rack_init(&e->master_rack);
+	cc_sample_voice_init(&e->preview);
 	e->output_gain = 1.0f;
 	e->mlp_cut = 1.0f;
 	e->duck_min_gain = 1.0f;
@@ -116,6 +117,7 @@ void cc_engine_panic(cc_engine_t *e)
 	cc_poly_panic(&e->poly);
 	cc_lead_panic(&e->lead);
 	e->pending_count = 0;
+	cc_sample_voice_stop(&e->preview);
 	e->test_tone = false;
 	e->duck_env = 0.0f;
 	e->duck_hold = 0;
@@ -146,6 +148,8 @@ void cc_engine_set_sample(cc_engine_t *e, uint32_t slot, const cc_sample_t *samp
 {
 	if (slot >= CC_SAMPLER_SLOTS)
 		return;
+	if (e->preview.active && e->preview.sample == e->samples[slot])
+		cc_sample_voice_stop(&e->preview); // its memory goes back to the loader after this block
 	e->samples[slot] = sample;
 	e->cache_valid = false; // re-resolve every track's slot pointer next block
 }
@@ -182,6 +186,10 @@ void cc_engine_command(cc_engine_t *e, const cc_audio_cmd_t *cmd)
 	}
 	case CC_AUDIO_CMD_SET_SAMPLE:
 		cc_engine_set_sample(e, cmd->param, (const cc_sample_t *)cmd->ptr);
+		break;
+	case CC_AUDIO_CMD_PREVIEW:
+		if (cmd->param < CC_SAMPLER_SLOTS && e->samples[cmd->param])
+			cc_sample_voice_play(&e->preview, e->samples[cmd->param], 0.0f, 0, 0, false, 0.8f, 0.0f);
 		break;
 	default:
 		break;
@@ -660,6 +668,11 @@ static void render_block(cc_engine_t *e, const cc_song_t *song, uint32_t m, int1
 	// 6b. Stream input (live engine only): streamed music / movie scrub audio.
 	if (e->stream)
 		(void)cc_audio_stream_pull(e->stream, e->ml, e->mr, m, e->output_gain);
+	if (e->preview.active) {
+		// The voice's gain is fixed at its start; output_gain trims it like the rest of the master.
+		e->preview.gain = 0.8f * e->output_gain;
+		cc_sample_voice_render(&e->preview, e->ml, e->mr, m);
+	}
 
 	// 7. Quantise (shared by live and bounce) and analyse.
 	for (uint32_t i = 0; i < m; i++) {

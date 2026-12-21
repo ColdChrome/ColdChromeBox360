@@ -108,6 +108,11 @@ bool cc_audio_set_sample(uint32_t slot, const cc_sample_t *sample)
 	return send_simple(CC_AUDIO_CMD_SET_SAMPLE, 0, 0, 0, (uint16_t)slot, 0.0f, sample);
 }
 
+bool cc_audio_preview_slot(uint32_t slot)
+{
+	return send_simple(CC_AUDIO_CMD_PREVIEW, 0, 0, 0, (uint16_t)slot, 0.0f, NULL);
+}
+
 bool cc_audio_test_tone(bool on)
 {
 	return send_simple(CC_AUDIO_CMD_TEST_TONE, 0, 0, 0, 0, on ? 1.0f : 0.0f, NULL);

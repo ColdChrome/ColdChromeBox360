@@ -262,6 +262,11 @@ int main(int argc, char **argv)
 				g_empty.rip.progress = 0.0f;
 				g_empty.rip.active = false;
 				g_empty.vault_count = g_empty.vault_total = 0;
+				// The header strings storage reports on a fresh console (no disc, nothing loaded).
+				g_empty.drive = "Dvd:\\ [NO DATA DISC - AUDIO CD RIP N/A]";
+				g_empty.current = "NO SAMPLE LOADED";
+				g_empty.storage = "ALL DRIVES";
+				g_empty.samples_loaded = 0;
 				cc_ui_data_bind(empty_provider);
 			} else {
 				cc_ui_data_bind(NULL);

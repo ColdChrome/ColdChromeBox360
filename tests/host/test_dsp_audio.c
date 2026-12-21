@@ -695,6 +695,32 @@ static void test_engine_test_tone_and_panic(void)
 	const cc_audio_cmd_t gn = { .type = CC_AUDIO_CMD_SET_PARAM, .param = CC_AUDIO_PARAM_MASTER_GAIN, .value = NAN };
 	cc_engine_command(&g_e, &gn);
 	EXPECT(g_e.output_gain == 1.5f);
+
+	// Preview voice (Crate Digger / Chop Lab audition): plays a slot once, stops when the slot is
+	// replaced (its memory goes back to the loader) and on panic. An empty slot is ignored.
+	static int16_t pcm[2000];
+	for (int i = 0; i < 2000; i++)
+		pcm[i] = (int16_t)((i & 16) ? 12000 : -12000);
+	const cc_sample_t smp = { .data = pcm, .frames = 2000, .rate = CC_AUDIO_RATE, .channels = 1, .root_note = 60 };
+	cc_engine_init(&g_e);
+	const cc_audio_cmd_t none = { .type = CC_AUDIO_CMD_PREVIEW, .param = 63 };
+	cc_engine_command(&g_e, &none);
+	EXPECT(!g_e.preview.active);
+	const cc_audio_cmd_t set = { .type = CC_AUDIO_CMD_SET_SAMPLE, .param = 63, .ptr = &smp };
+	cc_engine_command(&g_e, &set);
+	cc_engine_command(&g_e, &none);
+	cc_engine_render(&g_e, &s, BLK, g_master, NULL);
+	int pk = 0;
+	for (int i = 0; i < 2 * BLK; i++)
+		pk = abs(g_master[i]) > pk ? abs(g_master[i]) : pk;
+	EXPECT(g_e.preview.active && pk > 4000);
+	const cc_audio_cmd_t clear = { .type = CC_AUDIO_CMD_SET_SAMPLE, .param = 63, .ptr = NULL };
+	cc_engine_command(&g_e, &clear);
+	EXPECT(!g_e.preview.active);
+	cc_engine_command(&g_e, &set);
+	cc_engine_command(&g_e, &none);
+	cc_engine_command(&g_e, &panic);
+	EXPECT(!g_e.preview.active);
 }
 
 static void test_engine_kits_and_mixer(void)

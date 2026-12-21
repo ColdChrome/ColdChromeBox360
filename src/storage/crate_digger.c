@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "../audio/audio_thread.h"
 #include "../audio/dsp_drumkit.h"
 #include "../core/cc_log.h"
 #include "peer_media.h"
@@ -403,6 +404,10 @@ bool cc_crate_poll(void)
 		}
 		break;
 	case JOB_LOAD:
+		// Peer files are named by catalogue id ("C1E5D2BC.wav"): report the title instead.
+		if (g_job.ok && g_job.name[0] && cc_vfs_drive_of(g_job.path) == CC_DRIVE_PEER &&
+			!strcmp(g_status, cc_path_basename(g_job.path)))
+			cc_str_copy(g_status, sizeof g_status, g_job.name);
 		if (g_job.ok) {
 			cc_lab_set_source(&g_lab, cc_sample_regions()->lab_source, g_job.frames, g_job.channels, g_job.rate,
 				g_job.name);
@@ -412,6 +417,10 @@ bool cc_crate_poll(void)
 		break;
 	case JOB_EXPORT:
 		cc_slot_flush(); // the worker's commit goes live now
+		// A preview export is an audition: play it once the engine has the slot (same command ring,
+		// queued after the slot install).
+		if (g_job.ok && g_job.slot == CC_CRATE_PREVIEW_SLOT)
+			(void)cc_audio_preview_slot(CC_CRATE_PREVIEW_SLOT);
 		break;
 	default:
 		break;

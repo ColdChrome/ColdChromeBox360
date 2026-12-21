@@ -27,7 +27,6 @@ enum {
 };
 
 static const char *const k_cat_name[VAULT_CATS] = { "CDs", "DVDs", "GAMES", "HOMEBREW" };
-static const char *const k_cat_dir[VAULT_CATS] = { "Music", "Video", "Games", "Homebrew" };
 
 bool cc_media_vault_init(void)
 {
@@ -454,8 +453,11 @@ static void card(float x, float y, const cc_ui_title_t *t, bool sel)
 	const cc_color_t ic = sel ? rgb(0x3A4A30) : ui_tc(0x5E686F, 1.0f, 0xB9C4CB, 1.0f);
 	txt_fit(CC_FONT_M18, x + 120, y + 16, ink, 0, t->title);
 	w_icon(CC_ICON_CALENDAR, x + 120, y + 36, 15, ic);
-	char year[8];
-	snprintf(year, sizeof year, "%u", (unsigned)t->year);
+	char year[12];
+	if (t->year)
+		snprintf(year, sizeof year, "%u", (unsigned)t->year);
+	else
+		snprintf(year, sizeof year, "----"); // unknown (Y: Edit Metadata sets it)
 	cc_txt(CC_FONT_R15, x + 140, y + 37, ink, year);
 	w_icon(t->og ? CC_ICON_FILE : CC_ICON_DISC, x + 120, y + 56, 15, ic);
 	cc_txt(CC_FONT_R15, x + 140, y + 57, ink, t->kind);
@@ -554,11 +556,11 @@ static void pane(const cc_ui_t *ui)
 	}
 	if (n == 0) {
 		char msg[96];
-		snprintf(msg, sizeof msg, "No %s indexed on HDD1:\\%s\\ yet", k_cat_name[ui->vault_cat % VAULT_CATS],
-			k_cat_dir[ui->vault_cat % VAULT_CATS]);
+		// The scanner crawls every drive (file_browser.h), so no folder is named here.
+		snprintf(msg, sizeof msg, "No %s found on your drives yet", k_cat_name[ui->vault_cat % VAULT_CATS]);
 		cc_txt_al(CC_FONT_M18, px + pw * 0.5f, 400, ui_tc(0x3A444A, 1.0f, 0xC9D3D9, 1.0f), CC_ALIGN_CENTER, msg);
 		cc_txt_al(CC_FONT_R15, px + pw * 0.5f, 428, ui_tc(0x5A646B, 1.0f, 0xA9B4BB, 1.0f), CC_ALIGN_CENTER,
-			"The background scanner adds titles here as it finds them.");
+			"The background scanner adds them here as it finds them (Crate Digger: Y rescans).");
 		return;
 	}
 	// Cards are clipped by the pane's lower edge (the third row peeks in, as in the render).

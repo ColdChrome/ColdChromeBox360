@@ -7,6 +7,7 @@
 #include <string.h>
 
 #include "../sequencer/history.h"
+#include "../storage/vfs.h"
 #include "ui_internal.h"
 
 cc_color_t ui_ink(void)
@@ -136,6 +137,29 @@ static void info_text(cc_font_id_t f, float x, float y, cc_align_t al, const cha
 	ui_label_al(f, x, y, al, s);
 }
 
+// Left-aligned info text cut to max_w px with a trailing "..." (live strings: paths, stream titles).
+static void info_text_max(cc_font_id_t f, float x, float y, float max_w, const char *s)
+{
+	if (cc_text_width(f, 0, s) <= max_w) {
+		ui_label_al(f, x, y, CC_ALIGN_LEFT, s);
+		return;
+	}
+	char buf[160];
+	size_t n = strlen(s);
+	if (n > sizeof buf - 4)
+		n = sizeof buf - 4;
+	memcpy(buf, s, n);
+	for (;;) {
+		while (n > 0 && (buf[n - 1] & 0xC0) == 0x80)
+			n--; // never cut inside a UTF-8 sequence
+		memcpy(buf + n, "...", 4);
+		if (n == 0 || cc_text_width(f, 0, buf) <= max_w)
+			break;
+		n--;
+	}
+	ui_label_al(f, x, y, CC_ALIGN_LEFT, buf);
+}
+
 // Info text spanning exactly `width` px from x (tracking solved), in the colour `c`, with the
 // engraved shadow. The renders' strip type is narrower than Roboto, so widths are matched this way.
 static float info_fit(cc_font_id_t f, float x, float y, float width, cc_color_t c, const char *s)
@@ -194,7 +218,7 @@ static void header_crate(const cc_ui_t *ui)
 	info_text(CC_FONT_B20, 556, 59, CC_ALIGN_LEFT, "CRATE DIGGER // GAME AUDIO SAMPLER");
 	char buf[64];
 	snprintf(buf, sizeof buf, "STORAGE: %s", d->storage);
-	info_text(CC_FONT_R16, 556, 81, CC_ALIGN_LEFT, buf);
+	info_text_max(CC_FONT_R16, 556, 81, 200.0f, buf);
 	snprintf(buf, sizeof buf, "SAMPLES LOADED: %u", (unsigned)d->samples_loaded);
 	info_text(CC_FONT_R16, 764, 81, CC_ALIGN_LEFT, buf);
 	snprintf(buf, sizeof buf, "CURRENT TRACK: %s (%s)", cc_track_info[ui->cursor_track % CC_TRACKS].label,
@@ -211,11 +235,12 @@ static void header_song(const cc_ui_t *ui)
 	logo_lozenge(252, 33, 440, 75, true);
 	hdr_logo(320, 62, CC_FONT_LOGO30, 310, k_logo_box, 3, -1);
 	info_text(CC_FONT_B18, 712, 47, CC_ALIGN_LEFT, "SONG PLAYER // AUDIO CD & DVD RIPPER");
-	char buf[80];
+	char buf[160];
+	// Up to the lime swoosh at the plate's right end.
 	snprintf(buf, sizeof buf, "DRIVE: %s", d->drive);
-	info_text(CC_FONT_R15, 712, 68, CC_ALIGN_LEFT, buf);
+	info_text_max(CC_FONT_R15, 712, 68, 452.0f, buf);
 	snprintf(buf, sizeof buf, "CURRENT: %s", d->current);
-	info_text(CC_FONT_R15, 712, 88, CC_ALIGN_LEFT, buf);
+	info_text_max(CC_FONT_R15, 712, 88, 452.0f, buf);
 	// Lime corner swoosh at the plate's right end.
 	float pts[2 * 12];
 	for (int i = 0; i < 12; i++) {
@@ -281,7 +306,18 @@ static void header_arranger(const cc_ui_t *ui)
 	hdr_logo(365, 63, CC_FONT_LOGO45, 425, k_logo_360, 2, -1);
 	info_divider(273, 125, 931);
 	info_text(CC_FONT_M14, 293, 134, CC_ALIGN_LEFT, "ARRANGER // SONG CHAIN & BOUNCE ENGINE");
-	info_text(CC_FONT_M14, 623, 134, CC_ALIGN_LEFT, "PROJECT: FRENCH_GROOVE_V1.X360G");
+	if (ui->demo) {
+		info_text(CC_FONT_M14, 623, 134, CC_ALIGN_LEFT, "PROJECT: FRENCH_GROOVE_V1.X360G");
+	} else {
+		// The file Save Project / Quick Save writes for this song (the same FATX-safe name).
+		char file[40];
+		cc_fatx_name(ui->song.name[0] ? ui->song.name : "Untitled", file, sizeof file, 32);
+		for (char *c = file; *c; c++)
+			if (*c >= 'a' && *c <= 'z')
+				*c = (char)(*c - 32);
+		snprintf(buf, sizeof buf, "PROJECT: %s.X360G", file);
+		info_text_max(CC_FONT_M14, 623, 134, 262.0f, buf);
+	}
 	const uint32_t bars = cc_song_chain_bars(&ui->song);
 	const float secs = (float)bars * 4.0f * 60.0f / (ui->song.bpm > 1.0f ? ui->song.bpm : 120.0f);
 	snprintf(buf, sizeof buf, "LENGTH: %02d:%02d // %u BARS", (int)secs / 60, (int)secs % 60, (unsigned)bars);

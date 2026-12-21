@@ -212,7 +212,13 @@ void crate_input(cc_ui_t *ui, const cc_pad_state_t *pad)
 			}
 			ui_set_status(ui, msg);
 		} else if (ui->crate_focus == FOCUS_FILES) {
-			if (live_games()) {
+			const cc_crate_bank_view_t *bv = cc_crate_bank();
+			if (live_games() && bv->open && ui->crate_file < bv->count && !bv->entries[ui->crate_file].decodable) {
+				// Decoding reuses the lab's source buffer: refuse up front so the loaded sample stays.
+				const cc_xwb_entry_t *en = &bv->entries[ui->crate_file];
+				snprintf(msg, sizeof msg, "%s: %s isn't supported in this build", en->name,
+					cc_xwb_codec_name((cc_xwb_codec_t)en->codec));
+			} else if (live_games()) {
 				const uint32_t before = cc_crate_bank()->open;
 				if (cc_storage_activate_file(ui->crate_file)) {
 					if (!before && cc_crate_bank()->open)

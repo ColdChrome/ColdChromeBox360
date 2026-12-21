@@ -58,6 +58,7 @@ typedef enum {
 	CC_AUDIO_CMD_STOP,        // transport stop (notes release naturally)
 	CC_AUDIO_CMD_SET_LIVE,    // track = mute_mask, note = stutter, velocity = fill
 	CC_AUDIO_CMD_SET_SAMPLE,  // param = slot, ptr = const cc_sample_t * (or NULL)
+	CC_AUDIO_CMD_PREVIEW,     // param = slot: plays the slot once on the preview voice (Crate / Chop Lab audition)
 } cc_audio_cmd_type_t;
 
 typedef enum {
@@ -194,6 +195,9 @@ typedef struct {
 	// Stream input (NULL = none: the offline bounce never has one). Mixed after the master volume,
 	// scaled by output_gain, before the quantiser.
 	cc_audio_stream_t *stream;
+	// Preview voice (Crate Digger "Preview Sound", Chop Lab "Preview Chop"): one sampler slot played
+	// once at its own pitch straight into the master, after the master volume (like the stream).
+	cc_sample_voice_t preview;
 } cc_engine_t;
 
 // Not real-time: call once per instance (about 2.3 MB; keep it static or in an arena).
@@ -258,6 +262,8 @@ bool cc_audio_note_on(uint8_t track, uint8_t note, uint8_t velocity); // = cc_au
 bool cc_audio_note_off(uint8_t track, uint8_t note);
 bool cc_audio_set_param(cc_audio_param_t param, float value);
 bool cc_audio_set_sample(uint32_t slot, const cc_sample_t *sample);
+// Plays a sampler slot once on the preview voice (queued after any cc_audio_set_sample before it).
+bool cc_audio_preview_slot(uint32_t slot);
 bool cc_audio_test_tone(bool on);
 bool cc_audio_panic(void);
 // Drains meter frames, keeping the latest in *out. Returns false if none arrived.

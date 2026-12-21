@@ -382,7 +382,7 @@ static void fill_rip(cc_ui_data_t *d)
 	else
 		// No data disc (an Audio CD can't be read without raw CD-DA access, disc_ripper.h): say so
 		// instead of a bare "NO MOUNTABLE DISC" (QA P1-14).
-		CC_FMT(s_drive, sizeof s_drive, "Dvd:\\ [NO DATA DISC - AUDIO CD RIPPING NOT IN THIS BUILD] - HDD1:\\Samples\\Ripped");
+		CC_FMT(s_drive, sizeof s_drive, "Dvd:\\ [NO DATA DISC - AUDIO CD RIP N/A]");
 	d->drive = s_drive;
 	d->cd_track_count = 0;
 	for (uint32_t i = 0; i < CC_UI_MAX_CD_TRACKS && i < CC_RIP_LISTED && i < disc->entry_count; i++) {

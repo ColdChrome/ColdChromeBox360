@@ -271,6 +271,18 @@ static void walk(scan_t *s, const char *dir, uint32_t depth)
 	const int xex = find_entry(lv, "default.xex", false);
 	const int xbe = find_entry(lv, "default.xbe", false);
 	const char *folder_name = cc_path_basename(dir);
+	char root_name[24];
+	if (!folder_name[0] || folder_name[0] == '\\' || strchr(folder_name, ':')) {
+		// A drive root (a disc in the tray, a USB stick holding VIDEO_TS / tracks at its top level):
+		// name it after the drive, not "\".
+		const cc_drive_t d = cc_vfs_drive_of(dir);
+		const char *disp = (unsigned)d < CC_DRIVE_COUNT ? cc_vfs_drive_display(d) : "Drive";
+		size_t n = strlen(disp);
+		if (n && disp[n - 1] == ':')
+			n--;
+		snprintf(root_name, sizeof root_name, "%.*s %s", (int)n, disp, d == CC_DRIVE_DVD ? "Disc" : "Root");
+		folder_name = root_name;
+	}
 	if (xex >= 0 || xbe >= 0) {
 		char exe[CC_PATH_MAX];
 		cc_title_info_t ti;
@@ -347,7 +359,24 @@ void cc_scan_config_default(cc_scan_config_t *cfg)
 		1u << CC_DRIVE_DVD);
 }
 
-bool cc_scan_run(const cc_scan_config_t *cfg, cc_crate_index_t *out, const bool *cancel, cc_spsc_t *progress)
+// The final progress message of a scan (Core 0 swaps the index in when it arrives).
+static void push_done(cc_spsc_t *progress, const cc_crate_index_t *out, bool was_cancelled)
+{
+	cc_scan_progress_t p;
+	memset(&p, 0, sizeof p);
+	p.dirs = out->dirs_scanned;
+	p.items = out->count;
+	p.done = 1;
+	p.ok = !was_cancelled;
+	p.cancelled = was_cancelled;
+	cc_str_copy(p.current, sizeof p.current, p.cancelled ? "Scan cancelled" : "Scan complete");
+	// The final message must arrive: wait for room (Core 0 drains every frame).
+	for (uint32_t tries = 0; !cc_spsc_push(progress, &p) && tries < 2000; tries++)
+		cc_thread_sleep_ms(1);
+}
+
+static bool scan_run(const cc_scan_config_t *cfg, cc_crate_index_t *out, const bool *cancel, cc_spsc_t *progress,
+	bool send_done)
 {
 	scan_t *s = &g_scan;
 	memset(s, 0, sizeof *s);
@@ -390,20 +419,14 @@ bool cc_scan_run(const cc_scan_config_t *cfg, cc_crate_index_t *out, const bool 
 			walk(s, c.pinned[i], 0);
 		}
 	out->dirs_scanned = s->dirs;
-	if (progress) {
-		cc_scan_progress_t p;
-		memset(&p, 0, sizeof p);
-		p.dirs = s->dirs;
-		p.items = out->count;
-		p.done = 1;
-		p.ok = !cancelled(s);
-		p.cancelled = cancelled(s);
-		cc_str_copy(p.current, sizeof p.current, p.cancelled ? "Scan cancelled" : "Scan complete");
-		// The final message must arrive: wait for room (Core 0 drains every frame).
-		for (uint32_t tries = 0; !cc_spsc_push(progress, &p) && tries < 2000; tries++)
-			cc_thread_sleep_ms(1);
-	}
+	if (progress && send_done)
+		push_done(progress, out, cancelled(s));
 	return !cancelled(s);
+}
+
+bool cc_scan_run(const cc_scan_config_t *cfg, cc_crate_index_t *out, const bool *cancel, cc_spsc_t *progress)
+{
+	return scan_run(cfg, out, cancel, progress, true);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -651,11 +674,15 @@ static bool g_initialised;
 static void scan_job(void *context)
 {
 	(void)context;
-	g_job_ok = cc_scan_run(&g_job_config, g_back, &g_cancel, &g_progress_ring);
-	if (g_job_ok && !cc_index_save(CC_INDEX_PATH, g_back, &g_job_config))
+	// Core 0 swaps g_back as soon as the final progress message lands: the cache is written and the
+	// result logged before that message, from this job's own index.
+	cc_crate_index_t *const out = g_back;
+	g_job_ok = scan_run(&g_job_config, out, &g_cancel, &g_progress_ring, false);
+	if (g_job_ok && !cc_index_save(CC_INDEX_PATH, out, &g_job_config))
 		CC_LOGW("crawler", "could not write %s", CC_INDEX_PATH);
-	CC_LOGI("crawler", "scan %s: %u items in %u folders", g_job_ok ? "done" : "cancelled", (unsigned)g_back->count,
-		(unsigned)g_back->dirs_scanned);
+	CC_LOGI("crawler", "scan %s: %u items in %u folders", g_job_ok ? "done" : "cancelled", (unsigned)out->count,
+		(unsigned)out->dirs_scanned);
+	push_done(&g_progress_ring, out, !g_job_ok);
 }
 
 static void load_job(void *context)
