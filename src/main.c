@@ -6,6 +6,9 @@
 //   3. xsdk logo, Xenos GPU, bitmap text, 2D renderer, 720p presentation
 //   4. Core 1 audio rings and engine (no thread yet)
 //   5. XInput, theme engine, blades UI - which builds the song and primes the Core 1 song exchange
+//   5b. storage (Core 2 workers: crawler, ripper, Chop Lab jobs) right after the audio rings, then
+//       the peer network (io_net; failure only means "NETWORK OFFLINE"); after the blades exist,
+//       cc_storage_ui_bind swaps the placeholder screen data for the live crate / rip / vault data
 //   6. xsdk audio client and the feeder on hw thread 2: it reads the exchange from its first block,
 //      so the exchange must be initialised before it starts (cc_song_exchange_init rewrites all
 //      three slots and the reader's index, which would race a running feeder)
@@ -22,6 +25,8 @@
 #include "core/cc_spsc.h"
 #include "core/cc_thread.h"
 #include "input/controllers.h"
+#include "net/peer_stream.h"
+#include "storage/storage.h"
 #include "ui/blades.h"
 #include "ui/renderer.h"
 #include "ui/theme.h"
@@ -112,12 +117,18 @@ int main(void)
 
 	// Rings and engine first: the UI may queue commands from its first frame.
 	const bool audio_ready = cc_audio_init();
+	// Storage after the pools and the audio rings (storage.h); the peer network needs its workers.
+	cc_check("storage: workers and sample RAM ready", cc_storage_init());
+	const bool peers_up = cc_peer_init(NULL);
+	if (!peers_up)
+		CC_LOGW("main", "peer network unavailable: NETWORK PEERS shows NETWORK OFFLINE");
 	cc_input_init();
 	cc_theme_init(CC_THEME_LIGHT);
 	// The UI owns the song: cc_blades_init builds the default song and primes the Core 1 exchange
 	// (cc_song_exchange_init) - before the feeder starts reading it.
 	static cc_ui_t ui;
 	cc_blades_init(&ui);
+	cc_storage_ui_bind(); // live Crate Digger / ripper / Media Vault data from here on
 	const bool audio_running = audio_ready && cc_audio_start();
 	cc_check("audio: xsdk audio client open, Core 1 feeder started", audio_running);
 	if (!audio_running)
@@ -147,6 +158,9 @@ int main(void)
 			dt = 0.1f; // after the Guide or a hitch, don't jump animations
 
 		cc_input_poll();
+		// Storage and peers first: worker results and peer snapshots land before input and drawing.
+		cc_storage_tick();
+		cc_peer_tick();
 		if (cc_blades_input(&ui, cc_input_primary())) {
 			xsdk_present_end();
 			break;
@@ -198,6 +212,8 @@ int main(void)
 		}
 	}
 
+	cc_peer_shutdown();
+	cc_storage_shutdown();
 	cc_audio_shutdown();
 	xsdk_present_close();
 	cc_r_shutdown();

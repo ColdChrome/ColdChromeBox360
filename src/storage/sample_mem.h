@@ -22,6 +22,7 @@
 
 #include "../audio/sampler.h"
 #include "../core/cc_pool.h"
+#include "vfs.h"
 
 enum {
 	CC_LAB_SOURCE_BYTES = 24u * 1024u * 1024u, // 6.3 M samples: ~65 s stereo / 130 s mono at 48 kHz
@@ -70,6 +71,11 @@ uint32_t cc_slot_flush(void);
 const cc_sample_t *cc_slot_install(uint32_t slot, const int16_t *pcm, uint32_t frames, uint32_t channels, uint32_t rate,
 	uint8_t root_note);
 void cc_slot_clear(uint32_t slot);
+// The file that holds the same PCM as a reservation (the clip cache WAV, peer_media.h): set before
+// committing; it travels with the sample, so a project save can refer to it (SREF chunk, project.h).
+void cc_slot_set_source(uint32_t ticket, const char *path);
+// The live slot's source file. False (out = "") if none.
+bool cc_slot_source(uint32_t slot, char *out, size_t cap);
 const cc_sample_t *cc_slot_get(uint32_t slot);
 // The 64 descriptors (NULL = empty), e.g. for the offline bounce engine.
 const cc_sample_t *const *cc_slot_table(void);

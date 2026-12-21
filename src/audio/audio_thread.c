@@ -27,6 +27,7 @@ static cc_spsc_t g_meter_ring;
 static CC_ALIGNED(CC_CACHE_LINE) cc_audio_cmd_t g_cmd_storage[CC_AUDIO_CMD_RING];
 static CC_ALIGNED(CC_CACHE_LINE) cc_audio_meter_t g_meter_storage[CC_AUDIO_METER_RING];
 static cc_engine_t g_engine;
+static cc_audio_stream_t g_stream; // 512 KB: the live engine's stream input
 // Rendered when the UI has not published a song yet (the exchange's slots are still zero), so
 // auditions and the test tone work from the first frame.
 static cc_song_t g_fallback_song;
@@ -38,6 +39,8 @@ bool cc_audio_init(void)
 {
 	cc_engine_init(&g_engine);
 	g_engine.analysis = true; // spectrum + scope for the visualizer
+	cc_audio_stream_init(&g_stream);
+	cc_engine_set_stream(&g_engine, &g_stream);
 	cc_song_init_default(&g_fallback_song);
 	if (!cc_spsc_init(&g_cmd_ring, g_cmd_storage, CC_AUDIO_CMD_RING, sizeof(cc_audio_cmd_t)) ||
 		!cc_spsc_init(&g_meter_ring, g_meter_storage, CC_AUDIO_METER_RING, sizeof(cc_audio_meter_t))) {
@@ -126,6 +129,102 @@ bool cc_audio_poll_meter(cc_audio_meter_t *out)
 	if (any)
 		out->cmd_dropped = g_cmd_dropped;
 	return any;
+}
+
+// --- Stream input ring ----------------------------------------------------------------------------
+
+void cc_audio_stream_init(cc_audio_stream_t *s)
+{
+	s->head = s->tail = s->discard_to = 0;
+	s->underruns = s->frames_played = 0;
+	s->level = 0.0f;
+	s->was_full = false;
+	s->gain = 1.0f;
+}
+
+static uint32_t stream_tail(const cc_audio_stream_t *s)
+{
+	const uint32_t tail = __atomic_load_n(&s->tail, __ATOMIC_ACQUIRE);
+	const uint32_t disc = __atomic_load_n(&s->discard_to, __ATOMIC_ACQUIRE);
+	return (int32_t)(disc - tail) > 0 ? disc : tail;
+}
+
+uint32_t cc_audio_stream_push(cc_audio_stream_t *s, const int16_t *stereo, uint32_t frames)
+{
+	const uint32_t head = s->head; // own index
+	const uint32_t used = head - stream_tail(s);
+	const uint32_t space = used >= CC_AUDIO_STREAM_FRAMES ? 0 : CC_AUDIO_STREAM_FRAMES - used;
+	const uint32_t n = frames < space ? frames : space;
+	const uint32_t at = head & (CC_AUDIO_STREAM_FRAMES - 1);
+	const uint32_t first = n < CC_AUDIO_STREAM_FRAMES - at ? n : CC_AUDIO_STREAM_FRAMES - at;
+	memcpy(&s->data[2 * at], stereo, (size_t)first * 2 * sizeof(int16_t));
+	if (n > first)
+		memcpy(&s->data[0], stereo + 2 * first, (size_t)(n - first) * 2 * sizeof(int16_t));
+	__atomic_store_n(&s->head, head + n, __ATOMIC_RELEASE);
+	return n;
+}
+
+void cc_audio_stream_discard(cc_audio_stream_t *s)
+{
+	__atomic_store_n(&s->discard_to, s->head, __ATOMIC_RELEASE);
+}
+
+uint32_t cc_audio_stream_buffered(const cc_audio_stream_t *s)
+{
+	const uint32_t tail = stream_tail(s);
+	const uint32_t used = __atomic_load_n(&s->head, __ATOMIC_ACQUIRE) - tail;
+	return used > CC_AUDIO_STREAM_FRAMES ? CC_AUDIO_STREAM_FRAMES : used;
+}
+
+uint32_t cc_audio_stream_free(const cc_audio_stream_t *s)
+{
+	return CC_AUDIO_STREAM_FRAMES - cc_audio_stream_buffered(s);
+}
+
+cc_audio_stream_t *cc_audio_stream(void)
+{
+	return &g_stream;
+}
+
+uint32_t cc_audio_stream_write(const int16_t *stereo, uint32_t frames)
+{
+	return cc_audio_stream_push(&g_stream, stereo, frames);
+}
+
+void cc_audio_stream_clear(void)
+{
+	cc_audio_stream_discard(&g_stream);
+}
+
+uint32_t cc_audio_stream_fill(void)
+{
+	return cc_audio_stream_buffered(&g_stream);
+}
+
+uint32_t cc_audio_stream_space(void)
+{
+	return cc_audio_stream_free(&g_stream);
+}
+
+void cc_audio_stream_set_gain(float gain)
+{
+	if (!(gain >= 0.0f))
+		gain = 0.0f;
+	if (gain > 2.0f)
+		gain = 2.0f;
+	__atomic_store(&g_stream.gain, &gain, __ATOMIC_RELAXED);
+}
+
+float cc_audio_stream_level(void)
+{
+	float v;
+	__atomic_load(&g_stream.level, &v, __ATOMIC_RELAXED);
+	return v;
+}
+
+uint32_t cc_audio_stream_underruns(void)
+{
+	return __atomic_load_n(&g_stream.underruns, __ATOMIC_RELAXED);
 }
 
 // One block: drain commands, render, meter. Shared by the console feeder and host tests.

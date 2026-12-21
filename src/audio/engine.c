@@ -657,6 +657,10 @@ static void render_block(cc_engine_t *e, const cc_song_t *song, uint32_t m, int1
 		}
 	}
 
+	// 6b. Stream input (live engine only): streamed music / movie scrub audio.
+	if (e->stream)
+		(void)cc_audio_stream_pull(e->stream, e->ml, e->mr, m, e->output_gain);
+
 	// 7. Quantise (shared by live and bounce) and analyse.
 	for (uint32_t i = 0; i < m; i++) {
 		out[2 * i] = quantize(e->ml[i], &e->clipped_samples);
@@ -681,6 +685,46 @@ void cc_engine_render(cc_engine_t *e, const cc_song_t *song, uint32_t frames, in
 		render_block(e, song, m, master + 2 * done, stems, done);
 		done += m;
 	}
+}
+
+void cc_engine_set_stream(cc_engine_t *e, cc_audio_stream_t *stream)
+{
+	e->stream = stream;
+}
+
+// Consumer side of the stream ring (audio_thread.h). Real-time: bounded by `frames`, no locks.
+uint32_t cc_audio_stream_pull(cc_audio_stream_t *s, float *l, float *r, uint32_t frames, float extra_gain)
+{
+	uint32_t tail = s->tail; // own index
+	const uint32_t head = __atomic_load_n(&s->head, __ATOMIC_ACQUIRE);
+	const uint32_t disc = __atomic_load_n(&s->discard_to, __ATOMIC_ACQUIRE);
+	if ((int32_t)(disc - tail) > 0)
+		tail = disc;
+	uint32_t avail = head - tail;
+	if (avail > CC_AUDIO_STREAM_FRAMES) // cannot happen with a well-behaved producer; stay in bounds
+		avail = 0;
+	const uint32_t n = avail < frames ? avail : frames;
+	float gain;
+	__atomic_load(&s->gain, &gain, __ATOMIC_RELAXED);
+	if (!(gain >= 0.0f) || gain > 2.0f)
+		gain = 1.0f;
+	const float k = gain * extra_gain * (1.0f / 32768.0f);
+	float peak = 0.0f;
+	for (uint32_t i = 0; i < n; i++) {
+		const uint32_t at = (tail + i) & (CC_AUDIO_STREAM_FRAMES - 1);
+		const float a = (float)s->data[2 * at] * k, b = (float)s->data[2 * at + 1] * k;
+		l[i] += a;
+		r[i] += b;
+		const float m = cc_absf(a) > cc_absf(b) ? cc_absf(a) : cc_absf(b);
+		peak = m > peak ? m : peak;
+	}
+	if (n < frames && s->was_full)
+		__atomic_store_n(&s->underruns, s->underruns + 1, __ATOMIC_RELAXED);
+	s->was_full = n == frames;
+	__atomic_store(&s->level, &peak, __ATOMIC_RELAXED);
+	__atomic_store_n(&s->frames_played, s->frames_played + n, __ATOMIC_RELAXED);
+	__atomic_store_n(&s->tail, tail + n, __ATOMIC_RELEASE);
+	return n;
 }
 
 void cc_engine_fill_meter(const cc_engine_t *e, cc_audio_meter_t *m)

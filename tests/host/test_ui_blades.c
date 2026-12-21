@@ -1,7 +1,9 @@
 // Host tests for the Blades UI (ui_blades): text pipeline, renderer primitives, every screen and
 // overlay in both themes, and the controller map end to end through cc_blades_input.
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "audio/audio_thread.h"
 #include "input/controllers.h"
@@ -16,6 +18,11 @@
 #include "ui/renderer.h"
 #include "ui/theme.h"
 #include "ui/ui_data.h"
+#include "storage/project.h"
+#include "storage/vfs.h"
+#include "storage/vault.h"
+#include "ui/peers_ui.h"
+#include "ui/ui_internal.h"
 
 static cc_ui_t g_ui;
 static cc_pad_state_t g_pad;
@@ -37,6 +44,18 @@ static void tap(uint32_t buttons)
 	poll(0);
 }
 
+// Press and release a trigger (analog: past the threshold).
+static void tap_trigger(bool lt, bool rt)
+{
+	cc_xinput_raw_t raw;
+	memset(&raw, 0, sizeof raw);
+	raw.left_trigger = lt ? 255 : 0;
+	raw.right_trigger = rt ? 255 : 0;
+	cc_pad_apply_xinput(&g_pad, &raw, true);
+	cc_blades_input(&g_ui, &g_pad);
+	poll(0);
+}
+
 static void settle(void)
 {
 	cc_blades_update(&g_ui, 3.0f, NULL);
@@ -44,6 +63,12 @@ static void settle(void)
 
 static void fresh(void)
 {
+	// Earlier suites (storage) may leave a scanned catalogue behind: the UI tests use the placeholders.
+	static cc_crate_index_t empty;
+	memset(&empty, 0, sizeof empty);
+	cc_vault_build(&empty);
+	cc_ui_data_bind(NULL);
+	cc_ui_peers_bind(NULL);
 	cc_theme_init(CC_THEME_LIGHT);
 	cc_blades_init(&g_ui);
 	memset(&g_pad, 0, sizeof g_pad);
@@ -276,8 +301,13 @@ static void test_quick_menu_actions(void)
 	cc_pattern_t *p = &g_ui.song.patterns[g_ui.song.current_pattern];
 	tap(CC_BTN_BACK);
 	EXPECT(g_ui.qm_open);
-	// Rows wrap: up from Undo reaches Toggle Theme (the seventh, scrolled-in row).
+	// Rows wrap: up from Undo reaches the last row (Refresh Network Peers), scrolled into view.
 	tap(CC_BTN_DPAD_UP);
+	EXPECT(g_ui.qm_sel == CC_QM_REFRESH_PEERS && g_ui.qm_scroll == CC_QM_ROW_COUNT - 6);
+	EXPECT(draw_frame()->overflows == 0);
+	// Up from there to Toggle Theme (the seventh row).
+	for (uint32_t i = CC_QM_REFRESH_PEERS; i > CC_QM_THEME; i--)
+		tap(CC_BTN_DPAD_UP);
 	EXPECT(g_ui.qm_sel == CC_QM_THEME);
 	const cc_theme_id_t before = cc_theme_target();
 	tap(CC_BTN_A);
@@ -314,13 +344,30 @@ static void test_quick_menu_actions(void)
 	EXPECT(memcmp(dst->steps, p->steps, sizeof p->steps) == 0);
 	g_ui.song.current_pattern = 0;
 
-	// Quick Save logs its .x360g path.
-	g_ui.qm_sel = CC_QM_QUICK_SAVE;
-	tap(CC_BTN_A);
-	EXPECT(strstr(g_ui.status, ".x360g") != NULL);
-	char path[96];
-	EXPECT(cc_ui_quick_save_stub(&g_ui.song, path, sizeof path));
-	EXPECT(strncmp(path, "game:\\Projects\\", 15) == 0);
+	// Quick Save writes game:\Projects\<song>.x360g through storage (into a scratch host root).
+	{
+		char root[] = "/tmp/cc_ui_qs_XXXXXX";
+		EXPECT(mkdtemp(root) != NULL);
+		cc_vfs_set_host_root(root);
+		g_ui.qm_sel = CC_QM_QUICK_SAVE;
+		tap(CC_BTN_A);
+		EXPECT(strncmp(g_ui.status, "Saved ", 6) == 0 && strstr(g_ui.status, ".x360g") != NULL);
+		char path[96];
+		EXPECT(cc_ui_quick_save(&g_ui.song, path, sizeof path));
+		EXPECT(strncmp(path, "game:\\Projects\\", 15) == 0);
+		EXPECT(cc_vfs_exists(path));
+		cc_song_t loaded;
+		EXPECT(cc_project_load(path, &loaded, false) == CC_PROJECT_OK);
+		EXPECT(loaded.bpm == g_ui.song.bpm);
+		cc_vfs_remove(path);
+		char native[512];
+		cc_vfs_native("game:\\Projects", native, sizeof native);
+		rmdir(native);
+		cc_vfs_native("game:\\", native, sizeof native);
+		rmdir(native);
+		rmdir(root);
+		cc_vfs_set_host_root(NULL);
+	}
 
 	// Panic stops the transport.
 	g_ui.playing = true;
@@ -427,6 +474,330 @@ static void test_live_and_macros(void)
 	EXPECT(g_ui.song.version - v0 < 30); // fewer publishes than frames
 }
 
+// --- NETWORK PEERS ---------------------------------------------------------------------------------------
+// A recording fake network: two online consoles with libraries, share toggles that remember, and every
+// action the UI takes logged so the tests can check the calls (peer_stream.c may still be a stub).
+static struct {
+	bool online, share, cat[CC_SHARE_COUNT], playing;
+	uint32_t refreshes, saves, opens, previews, plays, stops, adds, share_calls, cat_calls;
+	uint32_t last_slot, last_id;
+	char added[32];
+} g_net;
+static cc_peer_catalog_t g_net_lib[2];
+
+static void net_view(cc_peer_view_t *v)
+{
+	memset(v, 0, sizeof *v);
+	v->online = g_net.online;
+	if (!v->online)
+		return;
+	v->my_ip = (10u << 24) | (0u << 16) | (0u << 8) | 5u;
+	strcpy(v->my_ip_text, "10.0.0.5");
+	strcpy(v->my_handle, "TESTER");
+	for (uint32_t i = 0; i < 2; i++) {
+		cc_peer_info_t *p = &v->peers[i];
+		p->slot = i + 3; // slots need not be dense
+		p->state = CC_PEER_ST_ONLINE;
+		p->library_generation = 1;
+		snprintf(p->handle, sizeof p->handle, "PEER%u", (unsigned)i);
+		snprintf(p->ip_text, sizeof p->ip_text, "10.0.0.%u", (unsigned)(20 + i));
+	}
+	v->peer_count = 2;
+}
+static const cc_peer_catalog_t *net_library(uint32_t slot)
+{
+	return g_net.online && slot >= 3 && slot < 5 ? &g_net_lib[slot - 3] : NULL;
+}
+static uint32_t net_filter(uint32_t slot, cc_share_cat_t cat, uint32_t *idx, uint32_t max)
+{
+	const cc_peer_catalog_t *c = net_library(slot);
+	uint32_t n = 0;
+	for (uint32_t i = 0; c && i < c->count && n < max; i++)
+		if (c->items[i].category == cat)
+			idx[n++] = i;
+	return n;
+}
+static bool net_share(void) { return g_net.share; }
+static void net_set_share(bool on) { g_net.share = on; g_net.share_calls++; }
+static bool net_cat(cc_share_cat_t c) { return g_net.cat[c]; }
+static void net_set_cat(cc_share_cat_t c, bool on) { g_net.cat[c] = on; g_net.cat_calls++; }
+static bool net_add(const char *ip) { snprintf(g_net.added, sizeof g_net.added, "%s", ip); g_net.adds++; return true; }
+static void net_refresh(uint32_t slot) { (void)slot; g_net.refreshes++; }
+static bool net_save(uint32_t slot, uint32_t id, const char *d) { (void)d; g_net.saves++; g_net.last_slot = slot; g_net.last_id = id; return true; }
+static void net_save_status(cc_peer_save_status_t *st) { memset(st, 0, sizeof *st); }
+static bool net_open(uint32_t slot, uint32_t id) { g_net.opens++; g_net.last_slot = slot; g_net.last_id = id; return true; }
+static bool net_preview(uint32_t slot, uint32_t id) { g_net.previews++; g_net.last_slot = slot; g_net.last_id = id; return true; }
+static bool net_play(uint32_t slot, uint32_t id) { g_net.plays++; g_net.playing = true; g_net.last_slot = slot; g_net.last_id = id; return true; }
+static void net_stop(void) { g_net.stops++; g_net.playing = false; }
+static bool net_playing(void) { return g_net.playing; }
+static void net_status(char *out, size_t n) { snprintf(out, n, "STREAMING"); }
+
+static const cc_ui_peer_source_t k_net = {
+	net_view, net_library, net_filter, net_share, net_set_share, net_cat, net_set_cat, net_add, net_refresh, net_save,
+	net_save_status, net_open, net_preview, net_play, net_stop, net_playing, net_status,
+};
+
+static void net_fresh(bool online)
+{
+	memset(&g_net, 0, sizeof g_net);
+	g_net.online = online;
+	g_net.cat[0] = g_net.cat[1] = g_net.cat[2] = g_net.cat[3] = true;
+	for (uint32_t k = 0; k < 2; k++) {
+		cc_peer_catalog_t *c = &g_net_lib[k];
+		memset(c, 0, sizeof *c);
+		for (uint32_t i = 0; i < 12; i++) {
+			cc_peer_item_t *it = &c->items[c->count++];
+			it->id = 1000u * (k + 1) + i;
+			it->category = (uint8_t)(i % CC_SHARE_COUNT);
+			it->art_seed = i;
+			it->art_color = 0x406080;
+			it->duration_ms = 61000;
+			it->size = 1u << 20;
+			snprintf(it->title, sizeof it->title, "Item %u-%u", (unsigned)k, (unsigned)i);
+			strcpy(it->ext, ".wav");
+		}
+	}
+	fresh();
+	cc_ui_peers_bind(&k_net);
+}
+
+static void test_peers_vault(void)
+{
+	net_fresh(true);
+	const unsigned long heap = cc_test_heap_calls();
+	tap(CC_BTN_START);
+	settle();
+	EXPECT(g_ui.vault_open && !g_ui.vault_net);
+	// LS toggles LOCAL -> NETWORK PEERS and asks every peer for a fresh library.
+	tap(CC_BTN_LS);
+	EXPECT(g_ui.vault_net && g_net.refreshes == 2);
+	EXPECT(draw_frame()->overflows == 0);
+	// GAMES shows the peers' SAMPLES: 3 per console. Right, Down -> the 4th; A opens it remotely.
+	tap(CC_BTN_DPAD_RIGHT);
+	tap(CC_BTN_DPAD_DOWN);
+	EXPECT(g_ui.vault_sel == 3);
+	tap(CC_BTN_A);
+	EXPECT(g_net.opens == 1 && g_net.last_slot == 4 && g_net.last_id == 2002); // 2nd console, its 1st sample
+	// X: Save to Local HDD.
+	tap(CC_BTN_X);
+	EXPECT(g_net.saves == 1 && g_net.last_id == 2002);
+	// CDs blade -> MUSIC; A on a track follows it to the Song Player.
+	tap(CC_BTN_LB);
+	tap(CC_BTN_LB);
+	EXPECT(g_ui.vault_cat == 0);
+	EXPECT(draw_frame()->overflows == 0);
+	tap(CC_BTN_A);
+	EXPECT(g_net.opens == 2 && g_net.last_id == 1000 && !g_ui.vault_open && g_ui.view == CC_VIEW_SONG_PLAYER);
+	// Y in the peers view opens the manual IP editor.
+	tap(CC_BTN_START);
+	tap(CC_BTN_Y);
+	EXPECT(g_ui.ip_open);
+	tap(CC_BTN_B);
+	EXPECT(!g_ui.ip_open && g_ui.vault_open);
+	// LS back to LOCAL.
+	tap(CC_BTN_LS);
+	EXPECT(!g_ui.vault_net);
+	EXPECT(cc_test_heap_calls() == heap);
+	// Offline: the empty state draws, nothing is listed and A does nothing.
+	g_net.online = false;
+	tap(CC_BTN_LS);
+	settle();
+	tap(CC_BTN_A);
+	EXPECT(g_net.opens == 2);
+	char title[96], sub[128];
+	EXPECT(ui_peer_state(CC_SHARE_SAMPLES, title, sizeof title, sub, sizeof sub));
+	EXPECT(strcmp(title, "NETWORK OFFLINE") == 0);
+	EXPECT(draw_frame()->overflows == 0);
+	// Online but nobody found.
+	g_net.online = true;
+	cc_ui_peers_bind(&k_net);
+	cc_peer_view_t none;
+	memset(&none, 0, sizeof none);
+	EXPECT(ui_peer_state(CC_SHARE_MUSIC, title, sizeof title, sub, sizeof sub) == false); // items listed
+	cc_ui_peers_bind(NULL);
+}
+
+static void test_peers_share_toggles(void)
+{
+	net_fresh(true);
+	const unsigned long heap = cc_test_heap_calls();
+	tap(CC_BTN_BACK);
+	EXPECT(g_ui.qm_open);
+	// Walk down to "Share My Library on LAN" with the D-pad.
+	while (g_ui.qm_sel != CC_QM_SHARE)
+		tap(CC_BTN_DPAD_DOWN);
+	EXPECT(g_ui.qm_scroll == CC_QM_SHARE - 5);
+	EXPECT(draw_frame()->overflows == 0);
+	tap(CC_BTN_A);
+	EXPECT(g_net.share && g_net.share_calls == 1);
+	EXPECT(strstr(g_ui.status, "ON") != NULL);
+	tap(CC_BTN_A);
+	EXPECT(!g_net.share && g_net.share_calls == 2);
+	// Per-category rows: Music, Videos, Samples, Projects.
+	for (uint32_t c = 0; c < CC_SHARE_COUNT; c++) {
+		tap(CC_BTN_DPAD_DOWN);
+		EXPECT(g_ui.qm_sel == CC_QM_SHARE_MUSIC + c);
+		tap(CC_BTN_A);
+		EXPECT(!g_net.cat[c] && g_net.cat_calls == c + 1);
+	}
+	EXPECT(draw_frame()->overflows == 0);
+	// Refresh row asks both consoles.
+	tap(CC_BTN_DPAD_DOWN);
+	tap(CC_BTN_DPAD_DOWN);
+	EXPECT(g_ui.qm_sel == CC_QM_REFRESH_PEERS);
+	tap(CC_BTN_A);
+	EXPECT(g_net.refreshes == 2);
+	EXPECT(cc_test_heap_calls() == heap);
+	cc_ui_peers_bind(NULL);
+}
+
+static void test_peers_manual_ip(void)
+{
+	net_fresh(true);
+	const unsigned long heap = cc_test_heap_calls();
+	tap(CC_BTN_BACK);
+	g_ui.qm_sel = CC_QM_ADD_PEER;
+	tap(CC_BTN_A);
+	EXPECT(g_ui.ip_open);
+	// Prefilled from this console's subnet, the last octet selected.
+	char ip[20];
+	ui_ip_text(&g_ui, ip, sizeof ip);
+	EXPECT(strcmp(ip, "10.0.0.1") == 0 && g_ui.ip_field == 3);
+	// D-pad editor: RT +10 twice, Up x3 -> 24; Left to the third octet, Down wraps 0 -> 255, Up -> 0,
+	// LT clamps at 0; Left twice to the first octet, X zeroes it, Up x192.
+	tap_trigger(false, true);
+	tap_trigger(false, true);
+	for (int i = 0; i < 3; i++)
+		tap(CC_BTN_DPAD_UP);
+	tap(CC_BTN_DPAD_LEFT);
+	tap(CC_BTN_DPAD_DOWN);
+	EXPECT(g_ui.ip_oct[2] == 255);
+	tap(CC_BTN_DPAD_UP);
+	tap_trigger(true, false);
+	tap(CC_BTN_DPAD_LEFT);
+	tap(CC_BTN_DPAD_LEFT);
+	EXPECT(g_ui.ip_field == 0);
+	tap(CC_BTN_X);
+	for (int i = 0; i < 192; i++)
+		tap(CC_BTN_DPAD_UP);
+	tap(CC_BTN_DPAD_RIGHT);
+	for (int i = 0; i < 168; i++)
+		tap(CC_BTN_DPAD_UP);
+	ui_ip_text(&g_ui, ip, sizeof ip);
+	EXPECT(strcmp(ip, "192.168.0.24") == 0);
+	EXPECT(draw_frame()->overflows == 0);
+	// Y: the on-screen keyboard is console-only; the host says so and keeps the editor.
+	tap(CC_BTN_Y);
+	EXPECT(g_ui.ip_open && g_ui.ip_msg[0] != 0);
+	// A adds exactly that string.
+	tap(CC_BTN_A);
+	EXPECT(!g_ui.ip_open && g_net.adds == 1 && strcmp(g_net.added, "192.168.0.24") == 0);
+	// Left from the first octet wraps to the last.
+	ui_ip_open(&g_ui);
+	g_ui.ip_field = 0;
+	tap(CC_BTN_DPAD_LEFT);
+	EXPECT(g_ui.ip_field == 3);
+	tap(CC_BTN_B);
+	EXPECT(!g_ui.ip_open && g_net.adds == 1);
+	EXPECT(cc_test_heap_calls() == heap);
+	cc_ui_peers_bind(NULL);
+}
+
+static void test_peers_crate_and_song(void)
+{
+	net_fresh(true);
+	const unsigned long heap = cc_test_heap_calls();
+	cc_blades_show(&g_ui, CC_VIEW_CRATE_DIGGER);
+	tap(CC_BTN_LS);
+	EXPECT(g_ui.crate_net && g_ui.crate_focus == 0);
+	EXPECT(draw_frame()->overflows == 0);
+	tap(CC_BTN_DPAD_DOWN);
+	EXPECT(g_ui.crate_net_sel == 1);
+	tap(CC_BTN_A);
+	EXPECT(g_net.previews == 1 && g_net.last_slot == 3 && g_net.last_id == 1006);
+	tap(CC_BTN_Y); // Save to Local HDD
+	EXPECT(g_net.saves == 1 && g_net.last_id == 1006);
+	// Six samples: down wraps.
+	for (int i = 0; i < 5; i++)
+		tap(CC_BTN_DPAD_DOWN);
+	EXPECT(g_ui.crate_net_sel == 0);
+	tap(CC_BTN_LS);
+	EXPECT(!g_ui.crate_net);
+
+	cc_blades_show(&g_ui, CC_VIEW_SONG_PLAYER);
+	tap(CC_BTN_LS);
+	EXPECT(g_ui.song_net);
+	EXPECT(draw_frame()->overflows == 0);
+	tap(CC_BTN_A); // stream the first track
+	EXPECT(g_net.plays == 1 && g_net.playing && g_net.last_id == 1000);
+	tap(CC_BTN_A); // again: stop
+	EXPECT(g_net.stops == 1 && !g_net.playing);
+	tap(CC_BTN_DPAD_DOWN);
+	tap(CC_BTN_X);
+	EXPECT(g_net.saves == 2 && g_net.last_id == 1004);
+	tap(CC_BTN_Y);
+	EXPECT(g_ui.ip_open);
+	tap(CC_BTN_B);
+	tap(CC_BTN_LS);
+	EXPECT(!g_ui.song_net);
+	// Movie sampler: B leaves it (without leaving the blade).
+	g_ui.movie_mode = true;
+	EXPECT(draw_frame()->overflows == 0);
+	tap(CC_BTN_B);
+	EXPECT(!g_ui.movie_mode && g_ui.view == CC_VIEW_SONG_PLAYER);
+	EXPECT(cc_test_heap_calls() == heap);
+	cc_ui_peers_bind(NULL);
+}
+
+static void test_storage_controls(void)
+{
+	// Crate Digger slicer controls are reachable: Right twice to the slicer, Up / Down pick the control.
+	fresh();
+	const unsigned long heap = cc_test_heap_calls();
+	cc_blades_show(&g_ui, CC_VIEW_CRATE_DIGGER);
+	tap(CC_BTN_DPAD_RIGHT);
+	tap(CC_BTN_DPAD_RIGHT);
+	EXPECT(g_ui.crate_focus == 2 && g_ui.crate_ctl == 3); // TRIM
+	tap(CC_BTN_DPAD_DOWN);
+	tap(CC_BTN_DPAD_DOWN);
+	EXPECT(g_ui.crate_ctl == 5); // ASSIGN
+	tap(CC_BTN_DPAD_DOWN);
+	EXPECT(g_ui.crate_ctl == 0); // START (wraps)
+	EXPECT(draw_frame()->overflows == 0);
+	tap(CC_BTN_DPAD_UP);
+	tap(CC_BTN_DPAD_UP);
+	tap(CC_BTN_DPAD_UP); // TRIM
+	tap(CC_BTN_DPAD_LEFT); // leaves the slicer from a button
+	EXPECT(g_ui.crate_focus == 1);
+	// Arranger: Y and X open the device picker (SAVE / BOUNCE); Left / Right switch the action; B closes.
+	cc_blades_show(&g_ui, CC_VIEW_ARRANGER);
+	tap(CC_BTN_Y);
+	EXPECT(g_ui.pick_open && g_ui.pick_action == 0 && g_ui.pick_count >= 1);
+	tap(CC_BTN_DPAD_RIGHT);
+	EXPECT(g_ui.pick_action == 1);
+	tap(CC_BTN_DPAD_RIGHT);
+	EXPECT(g_ui.pick_action == 2);
+	EXPECT(draw_frame()->overflows == 0);
+	tap(CC_BTN_B);
+	EXPECT(!g_ui.pick_open && g_ui.view == CC_VIEW_ARRANGER); // B closed the picker only
+	tap(CC_BTN_X);
+	EXPECT(g_ui.pick_open && g_ui.pick_action == 2);
+	tap(CC_BTN_B);
+	// The arrangement still plays from the selected block (RS).
+	g_ui.arr_block = 1;
+	tap(CC_BTN_RS);
+	EXPECT(g_ui.playing && g_ui.play_mode == CC_PLAY_SONG && g_ui.play_block == 1);
+	tap(CC_BTN_RS);
+	// Vault placeholder entries: A reports why it can't launch; Y needs the scanned library.
+	tap(CC_BTN_START);
+	tap(CC_BTN_A);
+	EXPECT(strstr(g_ui.status, "Can't launch") != NULL);
+	tap(CC_BTN_Y);
+	EXPECT(!g_ui.meta_open && strstr(g_ui.status, "Metadata") != NULL);
+	tap(CC_BTN_B);
+	(void)heap; // the picker stats drives (host file system): not a heap-free path
+}
+
 void test_suite_ui_blades(void)
 {
 	RUN(test_font_metrics);
@@ -440,5 +811,10 @@ void test_suite_ui_blades(void)
 	RUN(test_media_vault);
 	RUN(test_exit_chord);
 	RUN(test_live_and_macros);
+	RUN(test_peers_vault);
+	RUN(test_peers_share_toggles);
+	RUN(test_peers_manual_ip);
+	RUN(test_peers_crate_and_song);
+	RUN(test_storage_controls);
 	cc_theme_init(CC_THEME_LIGHT);
 }

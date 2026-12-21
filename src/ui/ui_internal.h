@@ -190,6 +190,66 @@ typedef struct {
 } ui_legend_t;
 void ui_legends(const ui_legend_t *l, uint32_t n, cc_font_id_t font, cc_color_t color, cc_color_t shadow);
 
+// Per-frame screen work outside input (movie scrub playhead, crate auto-preview).
+void scr_update(cc_ui_t *ui, float dt);
+void crate_update(cc_ui_t *ui);
+void song_update(cc_ui_t *ui, float dt);
+
+// --- NETWORK PEERS (peers_ui.c) ----------------------------------------------------------------------
+#include "../net/peer_stream.h"
+#include "peers_ui.h"
+// One shared item of one peer: library(slot)->items[index].
+typedef struct {
+	uint8_t slot;
+	uint16_t index;
+} ui_peer_ref_t;
+void ui_peers_tick(void);                              // snapshot the view once per frame
+const cc_peer_view_t *ui_peer_view(void);
+const cc_peer_info_t *ui_peer_info(uint32_t slot);     // NULL if not in the view
+uint32_t ui_peer_items(cc_share_cat_t cat, const ui_peer_ref_t **out); // across reachable peers
+const cc_peer_item_t *ui_peer_item(ui_peer_ref_t r);
+void ui_peers_refresh_all(void);
+// The empty / waiting state of a category's peer list: false when items can be listed. title is
+// "NETWORK OFFLINE", "No consoles found - add by IP", "FETCHING LIBRARY ..." etc.
+bool ui_peer_state(cc_share_cat_t cat, char *title, size_t tn, char *sub, size_t sn);
+// "MUSIC  .wav  4:05  42.1 MB"
+void ui_peer_item_detail(const cc_peer_item_t *it, char *out, size_t n);
+// "CHROMEKID @ 192.168.1.20"
+void ui_peer_where(uint32_t slot, char *out, size_t n);
+// Footer-style status: save progress / stream line ("" if none). Returns save progress 0..1 or -1.
+float ui_peer_activity(char *out, size_t n);
+// Actions with a status message.
+void ui_peer_open(cc_ui_t *ui, ui_peer_ref_t r);
+void ui_peer_save(cc_ui_t *ui, ui_peer_ref_t r);
+void ui_share_toggle(cc_ui_t *ui, int cat); // -1 = master switch
+// A small "(LS) Network Peers" / "(LS) Local Library" legend at a panel title's right end.
+void ui_peer_toggle_hint(float right, float cy, bool net, const char *local_name, bool dark_panel);
+// Centered empty-state text in a panel (dark: light ink on smoked glass).
+void ui_peer_empty(float cx, float y, cc_share_cat_t cat, bool dark_panel);
+
+// Modals (peers_ui.c, media_vault.c, scr_arranger.c).
+void ui_ip_open(cc_ui_t *ui);
+// Opens the Trigger-Reverse Movie Sampler on a .VOB (Song Player, movie mode).
+void ui_open_movie(cc_ui_t *ui, const char *path, const char *title);
+void ui_ip_text(const cc_ui_t *ui, char *out, size_t n); // "192.168.1.20"
+void ip_input(cc_ui_t *ui, const cc_pad_state_t *pad);
+void meta_input(cc_ui_t *ui, const cc_pad_state_t *pad);
+void pick_input(cc_ui_t *ui, const cc_pad_state_t *pad);
+void ui_modals_update(cc_ui_t *ui, float dt);
+void ui_modals_draw(const cc_ui_t *ui);
+void meta_draw(const cc_ui_t *ui);
+void pick_draw(const cc_ui_t *ui);
+// Shared modal chrome: dims the screen and draws a titled frosted panel.
+void ui_modal_frame(float x, float y, float w, float h, const char *title);
+// On-screen keyboard (console: xsdk_xam_keyboard; false on the host). Poll: 0 pending, 1 done, -1
+// cancelled / failed / none open.
+bool ui_kbd_open(const char *title, const char *desc, const char *def);
+int ui_kbd_poll(char *out, size_t n);
+bool ui_kbd_busy(void);
+// Lays out legends left to right from x with a gap; returns the end x.
+float ui_legend_run(const ui_legend_t *l, uint32_t n, float x, float cy, float gap, cc_font_id_t font, cc_color_t c,
+	cc_color_t sh);
+
 // Overlays
 void qm_draw(const cc_ui_t *ui);
 void qm_input(cc_ui_t *ui, const cc_pad_state_t *pad);

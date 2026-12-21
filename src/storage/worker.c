@@ -90,7 +90,7 @@ bool cc_worker_wait_idle(const cc_worker_t *w, uint32_t timeout_ms)
 	return true;
 }
 
-static cc_worker_t g_storage_worker, g_ripper_worker;
+static cc_worker_t g_storage_worker, g_ripper_worker, g_stream_worker;
 
 cc_worker_t *cc_storage_worker(void)
 {
@@ -100,4 +100,9 @@ cc_worker_t *cc_storage_worker(void)
 cc_worker_t *cc_ripper_worker(void)
 {
 	return &g_ripper_worker;
+}
+
+cc_worker_t *cc_stream_worker(void)
+{
+	return &g_stream_worker;
 }

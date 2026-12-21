@@ -24,6 +24,8 @@
 #include "ui/theme.h"
 #include "ui/ui_data.h"
 #include "ui/ui_internal.h"
+#include "storage/vfs.h"
+#include <unistd.h>
 
 void cc_audio_host_process_block(uint32_t block_index);
 
@@ -736,6 +738,66 @@ static void test_int_vault_and_exit(void)
 	EXPECT(!g_ui.qm_open && !g_ui.vault_open);
 }
 
+
+// Storage wiring end to end: Quick Save from the Quick Menu, then the Arranger's device picker saves
+// the song, the song changes, and LOAD (picker stage 2: the drive's project list) brings it back into
+// the engine.
+static void test_int_project_picker(void)
+{
+	fresh();
+	char root[] = "/tmp/cc_int_proj_XXXXXX";
+	EXPECT(mkdtemp(root) != NULL);
+	cc_vfs_set_host_root(root);
+	// Quick Menu > Quick Save (.x360g).
+	tap(CC_BTN_BACK);
+	g_ui.qm_sel = CC_QM_QUICK_SAVE;
+	tap(CC_BTN_A);
+	EXPECT(strncmp(g_ui.status, "Saved game:\\Projects\\", 21) == 0);
+	tap(CC_BTN_B);
+	EXPECT(!g_ui.qm_open);
+
+	ui_switch_view(&g_ui, CC_VIEW_ARRANGER, CC_TRANS_NONE);
+	const float bpm = g_ui.song.bpm;
+	tap(CC_BTN_Y);
+	EXPECT(g_ui.pick_open && g_ui.pick_action == 0);
+	// game: is always offered; pick it (the last entry).
+	EXPECT(g_ui.pick_count >= 1);
+	g_ui.pick_sel = g_ui.pick_count - 1;
+	tap(CC_BTN_A);
+	EXPECT(!g_ui.pick_open && strncmp(g_ui.status, "Saved ", 6) == 0);
+	// Change the tempo, then LOAD it back.
+	g_ui.song.bpm = bpm + 17.0f;
+	ui_publish(&g_ui);
+	tap(CC_BTN_Y);
+	tap(CC_BTN_DPAD_RIGHT);
+	EXPECT(g_ui.pick_action == 1);
+	g_ui.pick_sel = g_ui.pick_count - 1;
+	tap(CC_BTN_A);
+	EXPECT(g_ui.pick_open && g_ui.pick_stage == 1);
+	frame();
+	tap(CC_BTN_A);
+	EXPECT(!g_ui.pick_open && strncmp(g_ui.status, "Loaded ", 7) == 0);
+	EXPECT(fabsf(g_ui.song.bpm - bpm) < 0.01f);
+	pump(3);
+	EXPECT(fabsf(cc_song_acquire()->bpm - bpm) < 0.01f); // the engine has the loaded song
+	// The arrangement still plays after a load.
+	tap(CC_BTN_RS);
+	pump(3);
+	EXPECT(g_meter.transport.playing && g_meter.transport.mode == CC_PLAY_SONG);
+	tap(CC_BTN_RS);
+	// Clean the scratch tree.
+	char native[512], name[64], path[160];
+	cc_fatx_name(g_ui.song.name[0] ? g_ui.song.name : "Untitled", name, sizeof name, 32);
+	snprintf(path, sizeof path, "game:\\Projects\\%s.x360g", name);
+	cc_vfs_remove(path);
+	cc_vfs_native("game:\\Projects", native, sizeof native);
+	rmdir(native);
+	cc_vfs_native("game:\\", native, sizeof native);
+	rmdir(native);
+	rmdir(root);
+	cc_vfs_set_host_root(NULL);
+}
+
 static void test_int_controller_edges(void)
 {
 	fresh();
@@ -1032,6 +1094,7 @@ void test_suite_integration(void)
 	RUN(test_int_stick_macros);
 	RUN(test_int_interrupted_edit);
 	RUN(test_int_vault_and_exit);
+	RUN(test_int_project_picker);
 	RUN(test_int_controller_edges);
 	RUN(test_int_extremes);
 	RUN(test_int_history_overflow);

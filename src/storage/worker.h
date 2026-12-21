@@ -7,8 +7,9 @@
 // blocks on a condition variable instead of spinning, so it costs nothing while idle and never
 // delays the kernel's audio callback that also runs on hw thread 4 (xsdk docs/GUIDE.md, Audio).
 //
-// Two workers run: "storage" (scan, banks, decode, project, bounce) and "ripper" (long copies),
-// so a rip in the background never stalls a crate scan. Jobs report progress through atomics or
+// Three workers run: "storage" (scan, banks, decode, project, bounce, peer catalogue), "ripper"
+// (long copies) and "stream" (streamed music playback), so a rip or a song playing in the background
+// never stalls a crate scan. Jobs report progress through atomics or
 // their own SPSC rings and never touch UI state directly.
 #ifndef CC_WORKER_H
 #define CC_WORKER_H
@@ -55,8 +56,10 @@ bool cc_worker_idle(const cc_worker_t *w);
 // Waits (sleeping) for idle; for shutdown and tests. Returns false on timeout.
 bool cc_worker_wait_idle(const cc_worker_t *w, uint32_t timeout_ms);
 
-// The two application workers (started by cc_storage_init).
+// The application workers (started by cc_storage_init). "stream" runs one long job at a time: the
+// Song Player's streamed playback (local or peer WAV decoded ahead into the engine's stream input).
 cc_worker_t *cc_storage_worker(void);
 cc_worker_t *cc_ripper_worker(void);
+cc_worker_t *cc_stream_worker(void);
 
 #endif

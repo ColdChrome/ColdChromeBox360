@@ -9,6 +9,13 @@
 // maps "hdd:\X" to "<root>/hdd/X", "usb0:\X" to "<root>/usb0/X", and so on, so scanners, the ripper
 // and the project writer are exercised on real files without a console.
 //
+// Peer drives "peer0:".."peer7:" (CC_DRIVE_PEER, peer_media.h): read-only, one file per remote
+// catalogue item ("peer2:\1A2B3C4D.vob"). cc_file_open_read / read / pread / seek / size / close on
+// them go through io_net's blocking cc_peer_read_at with a 64 KB read-ahead window per open file
+// (a fixed table, no heap), so every loader works unchanged against a remote console. They block on
+// the network, so opening (and stat) is refused on Core 0 and Core 1: only the Core 2 workers may.
+// Create, write, mkdir, remove, rename, directory listing and stat-as-directory all fail.
+//
 // File I/O is POSIX open/read/write (no stdio): no hidden heap buffers, no locale, and the same
 // behaviour on newlib and glibc. FATX limits apply on the console: 42-character names, and an open
 // file can't be renamed or removed (xsdk docs/PITFALLS.md), so every writer closes before renaming.
@@ -35,11 +42,34 @@ typedef enum {
 	CC_DRIVE_MU0,
 	CC_DRIVE_MU1,
 	CC_DRIVE_COUNT,
+	// Not a local device: never in CC_DRIVE_COUNT loops, drive masks or g_drives[] lookups.
+	CC_DRIVE_PEER = 0xFE, // "peer0:".."peer7:" - a remote console's catalogue (read-only)
 	CC_DRIVE_NONE = 0xFF,
 } cc_drive_t;
 
+enum {
+	CC_VFS_PEER_SLOTS = 8,       // peer0: .. peer7: (= CC_PEER_MAX)
+	CC_VFS_PEER_FILES = 4,       // peer files open at once (all threads together)
+	CC_VFS_PEER_CACHE = 64 * 1024, // read-ahead window per open peer file
+};
+
 // Host only: the directory standing in for the console's drives (NULL or "" = current directory).
 void cc_vfs_set_host_root(const char *dir);
+
+// --- Peer drive backend -----------------------------------------------------------------------------
+// Defaults: io_net's cc_peer_read_at / cc_peer_item_size. Tests install a fake (NULL restores).
+typedef int64_t (*cc_vfs_peer_read_fn)(uint32_t slot, uint32_t item_id, uint64_t offset, void *buf, size_t n);
+typedef bool (*cc_vfs_peer_size_fn)(uint32_t slot, uint32_t item_id, uint64_t *size);
+void cc_vfs_set_peer_backend(cc_vfs_peer_read_fn read_at, cc_vfs_peer_size_fn item_size);
+// True when the calling thread may do (blocking) peer I/O: on the console only hardware threads 4/5
+// (Core 2); on the host always, unless a test simulates another thread with the override below.
+bool cc_vfs_peer_io_allowed(void);
+// Host test hook (all threads; ignored on the console): pretend to run on hardware thread hw (-1 = off).
+void cc_vfs_peer_simulate_hw(int32_t hw);
+// "peer<slot>:" path -> slot and item id ("peer2:\1A2B3C4D.vob"). False for anything else.
+bool cc_vfs_peer_parse(const char *path, uint32_t *slot, uint32_t *item_id);
+// Statistics for tests: backend reads issued since start.
+uint32_t cc_vfs_peer_backend_reads(void);
 
 // Canonical prefix "hdd:", display name "HDD1:" (as the reference renders write drives).
 const char *cc_vfs_drive_prefix(cc_drive_t d);
@@ -74,6 +104,7 @@ bool cc_str_copy(char *dst, size_t dst_size, const char *src);
 void cc_fatx_name(const char *in, char *out, size_t out_size, size_t max_len);
 
 // --- Files --------------------------------------------------------------------------------------
+// fd >= 0: a POSIX descriptor; fd <= -2: peer file -2-fd in the vfs's fixed table; -1: closed.
 typedef struct {
 	int fd;
 } cc_file_t;

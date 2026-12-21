@@ -10,6 +10,8 @@
 #include <unistd.h>
 
 #include "../core/cc_platform.h"
+#include "../core/cc_thread.h"
+#include "../net/peer_stream.h"
 
 #ifndef O_BINARY
 #define O_BINARY 0
@@ -41,6 +43,11 @@ static const struct {
 	{ "usb:", CC_DRIVE_USB0 },
 	{ "mu:", CC_DRIVE_MU0 },
 };
+
+static const char *const g_peer_prefix[CC_VFS_PEER_SLOTS] = { "peer0:", "peer1:", "peer2:", "peer3:", "peer4:", "peer5:",
+	"peer6:", "peer7:" };
+static const char *const g_peer_display[CC_VFS_PEER_SLOTS] = { "PEER0:", "PEER1:", "PEER2:", "PEER3:", "PEER4:", "PEER5:",
+	"PEER6:", "PEER7:" };
 
 #if CC_HOST
 static char g_host_root[CC_PATH_MAX];
@@ -99,9 +106,29 @@ const char *cc_vfs_drive_display(cc_drive_t d)
 	return (unsigned)d < CC_DRIVE_COUNT ? g_drives[d].display : "";
 }
 
+// "peerN:" -> N (0..7), else -1.
+static int peer_slot_of(const char *path)
+{
+	if (!cc_str_iprefix(path, "peer") || path[4] < '0' || path[4] >= '0' + CC_VFS_PEER_SLOTS || path[5] != ':')
+		return -1;
+	return path[4] - '0';
+}
+
+// Canonical prefix / display spelling of the drive a path starts with.
+static const char *drive_canon(cc_drive_t d, const char *path)
+{
+	if (d == CC_DRIVE_PEER)
+		return g_peer_prefix[peer_slot_of(path)];
+	return (unsigned)d < CC_DRIVE_COUNT ? g_drives[d].prefix : "";
+}
+
 // Length of the drive prefix (including the colon) and its drive, or 0.
 static size_t drive_prefix(const char *path, cc_drive_t *drive)
 {
+	if (peer_slot_of(path) >= 0) {
+		*drive = CC_DRIVE_PEER;
+		return 6;
+	}
 	for (uint32_t i = 0; i < CC_DRIVE_COUNT; i++)
 		if (cc_str_iprefix(path, g_drives[i].prefix)) {
 			*drive = (cc_drive_t)i;
@@ -131,7 +158,7 @@ bool cc_vfs_normalize(const char *path, char *out, size_t out_size)
 	const size_t skip = drive_prefix(path, &d);
 	size_t n = 0;
 	if (d != CC_DRIVE_NONE) {
-		const char *p = g_drives[d].prefix;
+		const char *p = drive_canon(d, path);
 		while (*p && n + 1 < out_size)
 			out[n++] = *p++;
 		if (n + 1 >= out_size)
@@ -155,7 +182,7 @@ bool cc_vfs_normalize(const char *path, char *out, size_t out_size)
 		out[n++] = c;
 	}
 	// Drop a trailing separator, except a drive root's.
-	const size_t root = d != CC_DRIVE_NONE ? strlen(g_drives[d].prefix) + 1 : 1;
+	const size_t root = d != CC_DRIVE_NONE ? strlen(drive_canon(d, path)) + 1 : 1;
 	if (n > root && out[n - 1] == '\\')
 		n--;
 	out[n] = 0;
@@ -167,6 +194,12 @@ bool cc_vfs_native(const char *path, char *out, size_t out_size)
 	char canon[CC_PATH_MAX];
 	if (!cc_vfs_normalize(path, canon, sizeof canon))
 		return false;
+	if (cc_vfs_drive_of(canon) == CC_DRIVE_PEER) {
+		// No file-system path behind a peer drive: every POSIX call on it fails cleanly.
+		if (out_size)
+			out[0] = 0;
+		return false;
+	}
 #if CC_TARGET_XBOX360
 	return cc_str_copy(out, out_size, canon);
 #else
@@ -216,7 +249,8 @@ void cc_vfs_display(const char *path, char *out, size_t out_size)
 		return;
 	}
 	size_t n = 0;
-	for (const char *s = g_drives[d].display; *s && n + 1 < out_size; s++)
+	const char *disp = d == CC_DRIVE_PEER ? g_peer_display[peer_slot_of(canon)] : g_drives[d].display;
+	for (const char *s = disp; *s && n + 1 < out_size; s++)
 		out[n++] = *s;
 	for (const char *s = canon + skip; *s && n + 1 < out_size; s++)
 		out[n++] = *s;
@@ -321,12 +355,175 @@ void cc_fatx_name(const char *in, char *out, size_t out_size, size_t max_len)
 	out[n] = 0;
 }
 
+// --- Peer files -----------------------------------------------------------------------------------
+
+static cc_vfs_peer_read_fn g_peer_read = cc_peer_read_at;
+static cc_vfs_peer_size_fn g_peer_size = cc_peer_item_size;
+static uint32_t g_peer_reads;
+static int32_t g_sim_hw = -1; // host tests only (no TLS: emulated TLS would allocate on the console)
+
+typedef struct {
+	uint32_t in_use; // claimed with a CAS: any worker thread may open
+	uint32_t slot, id;
+	uint64_t size, pos;
+	uint64_t cache_off; // file offset of cache[0]
+	uint32_t cache_len;
+	CC_ALIGNED(CC_CACHE_LINE) uint8_t cache[CC_VFS_PEER_CACHE];
+} peer_file_t;
+
+static peer_file_t g_peer_files[CC_VFS_PEER_FILES]; // 256 KB of read-ahead, static
+
+void cc_vfs_set_peer_backend(cc_vfs_peer_read_fn read_at, cc_vfs_peer_size_fn item_size)
+{
+	g_peer_read = read_at ? read_at : cc_peer_read_at;
+	g_peer_size = item_size ? item_size : cc_peer_item_size;
+}
+
+void cc_vfs_peer_simulate_hw(int32_t hw)
+{
+	g_sim_hw = hw;
+}
+
+bool cc_vfs_peer_io_allowed(void)
+{
+#if CC_TARGET_XBOX360
+	// Core 0 (hw 0/1: UI) and Core 1 (hw 2/3: audio) must never block on the network.
+	return cc_thread_current_hw() >= CC_HW_THREAD_WORKER;
+#else
+	const int32_t sim = __atomic_load_n(&g_sim_hw, __ATOMIC_RELAXED);
+	return sim < 0 || (uint32_t)sim >= CC_HW_THREAD_WORKER;
+#endif
+}
+
+uint32_t cc_vfs_peer_backend_reads(void)
+{
+	return __atomic_load_n(&g_peer_reads, __ATOMIC_RELAXED);
+}
+
+static uint32_t hex_digit(char c)
+{
+	if (c >= '0' && c <= '9')
+		return (uint32_t)(c - '0');
+	if (c >= 'a' && c <= 'f')
+		return (uint32_t)(c - 'a' + 10);
+	if (c >= 'A' && c <= 'F')
+		return (uint32_t)(c - 'A' + 10);
+	return 16;
+}
+
+bool cc_vfs_peer_parse(const char *path, uint32_t *slot, uint32_t *item_id)
+{
+	if (!path)
+		return false;
+	const int s = peer_slot_of(path);
+	if (s < 0)
+		return false;
+	const char *p = path + 6;
+	while (*p == '\\' || *p == '/')
+		p++;
+	uint32_t id = 0;
+	for (uint32_t i = 0; i < 8; i++) {
+		const uint32_t d = hex_digit(p[i]);
+		if (d > 15)
+			return false;
+		id = id << 4 | d;
+	}
+	// The id may be followed by an extension only (no subfolders on a peer drive).
+	for (const char *q = p + 8; *q; q++)
+		if (*q == '\\' || *q == '/' || *q == ':')
+			return false;
+	if (slot)
+		*slot = (uint32_t)s;
+	if (item_id)
+		*item_id = id;
+	return true;
+}
+
+static peer_file_t *peer_of(const cc_file_t *f)
+{
+	const int i = -2 - f->fd;
+	return (f->fd <= -2 && i < CC_VFS_PEER_FILES) ? &g_peer_files[i] : NULL;
+}
+
+static bool peer_open(cc_file_t *f, const char *path)
+{
+	uint32_t slot, id;
+	uint64_t size = 0;
+	if (!cc_vfs_peer_parse(path, &slot, &id) || !cc_vfs_peer_io_allowed() || !g_peer_size(slot, id, &size))
+		return false;
+	for (int i = 0; i < CC_VFS_PEER_FILES; i++) {
+		peer_file_t *p = &g_peer_files[i];
+		uint32_t expect = 0;
+		if (!__atomic_compare_exchange_n(&p->in_use, &expect, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+			continue;
+		p->slot = slot;
+		p->id = id;
+		p->size = size;
+		p->pos = 0;
+		p->cache_off = 0;
+		p->cache_len = 0;
+		f->fd = -2 - i;
+		return true;
+	}
+	return false; // table full
+}
+
+static bool peer_fetch(peer_file_t *p, uint64_t off, void *dst, size_t n, size_t *got)
+{
+	__atomic_add_fetch(&g_peer_reads, 1, __ATOMIC_RELAXED);
+	const int64_t r = g_peer_read(p->slot, p->id, off, dst, n);
+	*got = r > 0 ? (size_t)r : 0;
+	return r >= 0;
+}
+
+// Reads through the read-ahead window: requests at least a window long go straight to the backend
+// (bulk decode reads); short ones are served from, or refill, the window.
+static size_t peer_pread(peer_file_t *p, void *buf, size_t n, uint64_t offset)
+{
+	if (offset >= p->size)
+		return 0;
+	if (n > p->size - offset)
+		n = (size_t)(p->size - offset);
+	uint8_t *out = (uint8_t *)buf;
+	size_t done = 0;
+	while (done < n) {
+		const uint64_t at = offset + done;
+		if (p->cache_len && at >= p->cache_off && at < p->cache_off + p->cache_len) {
+			const size_t in = (size_t)(p->cache_off + p->cache_len - at);
+			const size_t take = in < n - done ? in : n - done;
+			memcpy(out + done, p->cache + (at - p->cache_off), take);
+			done += take;
+			continue;
+		}
+		size_t got = 0;
+		if (n - done >= CC_VFS_PEER_CACHE) {
+			const size_t want = (n - done) / CC_VFS_PEER_CACHE * CC_VFS_PEER_CACHE;
+			if (!peer_fetch(p, at, out + done, want, &got) || !got)
+				break;
+			done += got;
+			if (got < want)
+				break; // short only at the end
+			continue;
+		}
+		const uint64_t left = p->size - at;
+		const size_t fill = left < CC_VFS_PEER_CACHE ? (size_t)left : CC_VFS_PEER_CACHE;
+		p->cache_len = 0;
+		if (!peer_fetch(p, at, p->cache, fill, &got) || !got)
+			break;
+		p->cache_off = at;
+		p->cache_len = (uint32_t)got;
+	}
+	return done;
+}
+
 // --- Files ----------------------------------------------------------------------------------------
 
 bool cc_file_open_read(cc_file_t *f, const char *path)
 {
 	char native[CC_PATH_MAX];
 	f->fd = -1;
+	if (cc_vfs_drive_of(path) == CC_DRIVE_PEER)
+		return peer_open(f, path);
 	if (!cc_vfs_native(path, native, sizeof native))
 		return false;
 	f->fd = open(native, O_RDONLY | O_BINARY);
@@ -345,6 +542,12 @@ bool cc_file_create(cc_file_t *f, const char *path)
 
 size_t cc_file_read(cc_file_t *f, void *buf, size_t n)
 {
+	peer_file_t *p = peer_of(f);
+	if (p) {
+		const size_t got = peer_pread(p, buf, n, p->pos);
+		p->pos += got;
+		return got;
+	}
 	size_t done = 0;
 	while (done < n) {
 		const ssize_t r = read(f->fd, (uint8_t *)buf + done, n - done);
@@ -359,6 +562,9 @@ size_t cc_file_read(cc_file_t *f, void *buf, size_t n)
 
 size_t cc_file_pread(cc_file_t *f, void *buf, size_t n, uint64_t offset)
 {
+	peer_file_t *p = peer_of(f);
+	if (p)
+		return peer_pread(p, buf, n, offset);
 	size_t done = 0;
 	while (done < n) {
 		const ssize_t r = pread(f->fd, (uint8_t *)buf + done, n - done, (off_t)(offset + done));
@@ -401,18 +607,29 @@ bool cc_file_pwrite(cc_file_t *f, const void *buf, size_t n, uint64_t offset)
 
 bool cc_file_seek(cc_file_t *f, uint64_t offset)
 {
+	peer_file_t *p = peer_of(f);
+	if (p) {
+		p->pos = offset;
+		return true;
+	}
 	return lseek(f->fd, (off_t)offset, SEEK_SET) == (off_t)offset;
 }
 
 uint64_t cc_file_size(cc_file_t *f)
 {
+	const peer_file_t *p = peer_of(f);
+	if (p)
+		return p->size;
 	struct stat st;
 	return fstat(f->fd, &st) == 0 ? (uint64_t)st.st_size : 0;
 }
 
 void cc_file_close(cc_file_t *f)
 {
-	if (f->fd >= 0)
+	peer_file_t *p = peer_of(f);
+	if (p)
+		__atomic_store_n(&p->in_use, 0u, __ATOMIC_RELEASE);
+	else if (f->fd >= 0)
 		close(f->fd);
 	f->fd = -1;
 }
@@ -421,6 +638,18 @@ bool cc_vfs_stat(const char *path, uint64_t *size, bool *is_dir)
 {
 	char native[CC_PATH_MAX];
 	struct stat st;
+	if (cc_vfs_drive_of(path) == CC_DRIVE_PEER) {
+		// A peer item is a plain file (never a directory); asking blocks, so workers only.
+		uint32_t slot, id;
+		uint64_t sz = 0;
+		if (!cc_vfs_peer_parse(path, &slot, &id) || !cc_vfs_peer_io_allowed() || !g_peer_size(slot, id, &sz))
+			return false;
+		if (size)
+			*size = sz;
+		if (is_dir)
+			*is_dir = false;
+		return true;
+	}
 	if (!cc_vfs_native(path, native, sizeof native) || stat(native, &st) != 0)
 		return false;
 	if (size)
@@ -442,6 +671,8 @@ bool cc_vfs_mkdirs(const char *path)
 		return false;
 	cc_drive_t d;
 	size_t i = drive_prefix(canon, &d);
+	if (d == CC_DRIVE_PEER)
+		return false; // read-only
 	if (d != CC_DRIVE_NONE)
 		i++; // the root's separator
 #if !CC_TARGET_XBOX360

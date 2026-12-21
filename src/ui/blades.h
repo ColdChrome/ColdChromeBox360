@@ -88,7 +88,15 @@ typedef enum {
 	CC_QM_RESET_TRACK,
 	CC_QM_PANIC,
 	CC_QM_THEME,
-	CC_QM_EXTRACTION, // the Background Extraction card (when a rip runs)
+	CC_QM_SHARE,          // "Share My Library on LAN [ON/OFF]" (peer_stream.h master switch)
+	CC_QM_SHARE_MUSIC,    // per-category share toggles, in cc_share_cat_t order
+	CC_QM_SHARE_VIDEOS,
+	CC_QM_SHARE_SAMPLES,
+	CC_QM_SHARE_PROJECTS,
+	CC_QM_ADD_PEER,       // manual IP entry (on-screen keyboard / D-pad octet editor)
+	CC_QM_REFRESH_PEERS,
+	CC_QM_ROW_COUNT,      // selectable rows
+	CC_QM_EXTRACTION = CC_QM_ROW_COUNT, // the Background Extraction card (when a rip runs)
 } cc_qm_item_t;
 
 typedef struct {
@@ -164,6 +172,30 @@ typedef struct {
 	float sweep_dir;      // reserved
 	uint32_t vault_scroll;
 	uint32_t demo;        // non-zero: preview / screenshot state (no idle fades)
+	uint32_t qm_scroll;   // first visible Quick Menu row
+	// NETWORK PEERS views (peer_stream.h): LS toggles each between the local library and the peers'.
+	bool vault_net, crate_net, song_net;
+	uint32_t crate_net_sel, song_net_sel;
+	// Crate Digger slicer: the control D-pad up / down picks while the slicer has focus.
+	uint32_t crate_ctl;       // 0 START, 1 END, 2 PITCH, 3 TRIM, 4 LOOP, 5 ASSIGN
+	bool crate_autopreview;   // audition the lab once the decode A started finishes
+	// Song Player: Trigger-Reverse Movie Sampler in place of the Chop Lab (DVD / .VOB sources).
+	bool movie_mode;
+	// Manual peer IP entry (modal): D-pad octet editor, Y the console's on-screen keyboard.
+	bool ip_open;
+	uint8_t ip_oct[4];
+	uint32_t ip_field;
+	char ip_msg[64];
+	// Media Vault metadata override (modal).
+	bool meta_open;
+	uint32_t meta_cat, meta_index, meta_year, meta_field;
+	char meta_title[64];
+	// Arranger device picker (modal): SAVE / LOAD / BOUNCE to a present drive.
+	bool pick_open;
+	uint32_t pick_action;     // 0 save, 1 load, 2 bounce
+	uint32_t pick_sel, pick_count, pick_stage; // stage 1: LOAD's project list
+	uint8_t pick_dev[8];      // cc_project_device indices of present drives
+	bool pick_bundle;
 } cc_ui_t;
 
 void cc_blades_init(cc_ui_t *ui);
@@ -179,8 +211,7 @@ void cc_blades_show(cc_ui_t *ui, cc_view_t view);
 // Deterministic demo state for screenshots (tools/preview): meters, playhead, selections as in the
 // reference renders.
 void cc_blades_demo_state(cc_ui_t *ui);
-// Quick Save (.x360g): the project writer lands with storage; until then this logs the path it would
-// write (game:\Projects\<name>_<seed>.x360g) and reports success.
-bool cc_ui_quick_save_stub(const cc_song_t *song, char *path_out, uint32_t path_size);
+// Quick Save (.x360g): cc_project_quick_save (storage). Returns success; path_out gets the path.
+bool cc_ui_quick_save(const cc_song_t *song, char *path_out, uint32_t path_size);
 
 #endif

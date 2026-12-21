@@ -9,6 +9,10 @@
 //                              cc_crate_preview() exports the region to the preview slot
 //   slicer (start/end/pitch/loop) cc_crate_lab() + chop.h editing calls
 //   X (assign to track)        cc_crate_assign(song, track): export to a free slot, USER WAV kit
+//                              (a source on a peer drive, dvd: or a fresh rip is also written to the
+//                              clip cache, peer_media.h, so a saved project refers to the local copy)
+// Any path above may be on a peer drive ("peer2:\1A2B3C4D.xwb", peer_media.h): the jobs run on the
+// worker, where the vfs reads it from the remote console.
 //
 // Every file read and decode runs on the Core 2 storage worker; Core 0 polls (cc_crate_poll) and
 // only then swaps in the finished listing / bank view / lab source. GOD titles keep their files
@@ -82,6 +86,10 @@ void cc_crate_close_bank(void);
 // Decodes a WAV file (entry ignored) or a bank entry into the lab.
 bool cc_crate_load(uint32_t file_index, uint32_t entry_index);
 bool cc_crate_load_path(const char *path, uint32_t entry_index); // any .wav / .xwb path
+// Same, with the name the lab (and a clip cache file) shows - e.g. a peer item's catalogue title.
+bool cc_crate_load_path_named(const char *path, uint32_t entry_index, const char *name);
+// The file the lab's source was decoded from ("" if none). Peer paths ("peer2:\...") included.
+const char *cc_crate_lab_source_path(void);
 // Stretch the lab region to a BPM (worker).
 bool cc_crate_stretch(float target_bpm);
 // Exports the lab region to the preview slot (worker), for an A-button audition.

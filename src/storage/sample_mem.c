@@ -16,6 +16,7 @@ typedef struct {
 	uint64_t retire_us;
 	uint16_t prev, next; // address order
 	uint8_t state;
+	char source[CC_PATH_MAX]; // file holding the same PCM (clip cache / original), "" if none
 } block_t;
 
 static cc_sample_regions_t g_regions;
@@ -142,6 +143,7 @@ static int16_t *reserve_locked(uint32_t frames, uint32_t channels, uint32_t *tic
 			}
 		}
 		b->state = B_RESERVED;
+		b->source[0] = 0;
 		*ticket = i;
 		return (int16_t *)(void *)(g_regions.heap + b->offset);
 	}
@@ -280,6 +282,28 @@ void cc_slot_clear(uint32_t slot)
 	pthread_mutex_lock(&g_lock);
 	retire_slot(slot);
 	pthread_mutex_unlock(&g_lock);
+}
+
+void cc_slot_set_source(uint32_t ticket, const char *path)
+{
+	pthread_mutex_lock(&g_lock);
+	if (ticket < CC_SLOT_BLOCKS && g_blocks[ticket].state == B_RESERVED)
+		cc_str_copy(g_blocks[ticket].source, sizeof g_blocks[ticket].source, path ? path : "");
+	pthread_mutex_unlock(&g_lock);
+}
+
+bool cc_slot_source(uint32_t slot, char *out, size_t cap)
+{
+	if (cap)
+		out[0] = 0;
+	if (slot >= CC_SAMPLER_SLOTS)
+		return false;
+	pthread_mutex_lock(&g_lock);
+	const uint16_t b = g_slot_block[slot];
+	if (b != NIL)
+		cc_str_copy(out, cap, g_blocks[b].source);
+	pthread_mutex_unlock(&g_lock);
+	return cap && out[0];
 }
 
 const cc_sample_t *cc_slot_get(uint32_t slot)

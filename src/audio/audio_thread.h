@@ -23,6 +23,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "../core/cc_platform.h"
 #include "../sequencer/clock.h"
 #include "../sequencer/song.h"
 #include "dsp_drumkit.h"
@@ -43,6 +44,7 @@ enum {
 	CC_ENGINE_PENDING = 64,     // queued auditions / injected events per block
 	CC_ENGINE_DELAY = 65536,    // master delay line, frames per channel (1.36 s)
 	CC_DRUM_TRACKS = 5,
+	CC_AUDIO_STREAM_FRAMES = 1u << 17, // stream input ring: 131072 frames = 2.73 s at 48 kHz
 };
 
 typedef enum {
@@ -97,6 +99,39 @@ typedef struct {
 	uint8_t arp_note;                                 // last arp note
 	uint8_t reserved[3];
 } cc_audio_meter_t;
+
+// --- Stream input (PCM from Core 0 or a worker into the live master) ----------------------------
+// A lock-free single-producer / single-consumer ring of interleaved 16-bit stereo at 48 kHz that
+// the engine mixes into the master after the master volume and before the quantiser (added by
+// storage_crate for the Song Player's streamed music and the movie sampler's scrub audio). The
+// producer (one thread at a time: a storage worker decoding ahead, or Core 0) pushes whole frames;
+// the engine pulls on Core 1 with no allocation, no locks and bounded work. An empty ring is
+// silence, never a stall. Positions are free-running frame counters (wrap-safe), so "clear" is a
+// producer-side discard mark the consumer jumps to, without the producer touching the tail.
+typedef struct {
+	CC_ALIGNED(CC_CACHE_LINE) uint32_t head; // frames written (producer)
+	uint32_t discard_to;                     // producer: the consumer skips everything before this
+	float gain;                              // linear, set by Core 0 (default 1)
+	CC_ALIGNED(CC_CACHE_LINE) uint32_t tail; // frames consumed (consumer)
+	uint32_t underruns;                      // blocks that ran dry right after a full one (consumer)
+	uint32_t frames_played;                  // (consumer)
+	float level;                             // peak of the last pulled block, 0..1 (consumer)
+	bool was_full;                           // consumer: the previous block had all its frames
+	CC_ALIGNED(CC_CACHE_LINE) int16_t data[CC_AUDIO_STREAM_FRAMES * 2];
+} cc_audio_stream_t;
+
+void cc_audio_stream_init(cc_audio_stream_t *s);
+// Producer: copies up to `frames` stereo frames; returns how many fitted (the rest is the caller's
+// to retry later). Never blocks.
+uint32_t cc_audio_stream_push(cc_audio_stream_t *s, const int16_t *stereo, uint32_t frames);
+// Producer: drops everything buffered (stop / seek / switching source).
+void cc_audio_stream_discard(cc_audio_stream_t *s);
+// Either side: frames buffered / free (approximate while the other side runs).
+uint32_t cc_audio_stream_buffered(const cc_audio_stream_t *s);
+uint32_t cc_audio_stream_free(const cc_audio_stream_t *s);
+// Consumer (Core 1, real-time): adds up to `frames` buffered frames x gain x extra_gain into l/r
+// (float, -1..1 scale). Returns frames taken; the rest of the block is left untouched (silence).
+uint32_t cc_audio_stream_pull(cc_audio_stream_t *s, float *l, float *r, uint32_t frames, float extra_gain);
 
 // --- Engine (platform independent, used by the feeder and by the offline bounce) ---------------
 
@@ -155,6 +190,10 @@ typedef struct {
 	float tr[CC_TRACKS][CC_AUDIO_BLOCK];
 	float ml[CC_AUDIO_BLOCK], mr[CC_AUDIO_BLOCK];
 	float duck[CC_AUDIO_BLOCK];
+
+	// Stream input (NULL = none: the offline bounce never has one). Mixed after the master volume,
+	// scaled by output_gain, before the quantiser.
+	cc_audio_stream_t *stream;
 } cc_engine_t;
 
 // Not real-time: call once per instance (about 2.3 MB; keep it static or in an arena).
@@ -183,6 +222,8 @@ void cc_engine_command(cc_engine_t *e, const cc_audio_cmd_t *cmd);
 void cc_engine_render(cc_engine_t *e, const cc_song_t *song, uint32_t frames, int16_t *master_interleaved,
 	float *const stems[CC_TRACKS]);
 uint32_t cc_engine_active_voices(const cc_engine_t *e);
+// Attaches (or with NULL detaches) a stream input. Not real-time: between renders.
+void cc_engine_set_stream(cc_engine_t *e, cc_audio_stream_t *stream);
 // Copies transport, per-track peaks, spectrum, scope, sidechain and arp state into a meter.
 void cc_engine_fill_meter(const cc_engine_t *e, cc_audio_meter_t *m);
 // Fills peak/RMS from a block of interleaved s16.
@@ -221,5 +262,16 @@ bool cc_audio_test_tone(bool on);
 bool cc_audio_panic(void);
 // Drains meter frames, keeping the latest in *out. Returns false if none arrived.
 bool cc_audio_poll_meter(cc_audio_meter_t *out);
+
+// Live engine stream input (see cc_audio_stream_t). Producer calls: ONE producer at a time, from
+// Core 0 or a worker (storage_crate arbitrates: the Song Player streamer or the movie scrub).
+cc_audio_stream_t *cc_audio_stream(void);
+uint32_t cc_audio_stream_write(const int16_t *stereo, uint32_t frames); // frames accepted
+void cc_audio_stream_clear(void);                                       // producer side
+uint32_t cc_audio_stream_fill(void);                                    // frames buffered
+uint32_t cc_audio_stream_space(void);                                   // frames free
+void cc_audio_stream_set_gain(float gain);                              // 0..2 linear, any thread
+float cc_audio_stream_level(void);                                      // last block's peak
+uint32_t cc_audio_stream_underruns(void);
 
 #endif

@@ -8,6 +8,8 @@
 #include <string.h>
 
 #include "../sequencer/history.h"
+#include "../storage/project.h"
+#include "../storage/sample_mem.h"
 #include "ui_internal.h"
 
 #define TL_X0 423.0f      // bar 1
@@ -34,6 +36,195 @@ static void chain_cmd(cc_ui_t *ui, const char *verb)
 	info.kind = CC_CMD_CHAIN;
 	snprintf(info.label, sizeof info.label, "%s Block %u", verb, (unsigned)(ui->arr_block + 1));
 	cc_history_begin(&ui->song, &info);
+}
+
+// --- Device picker: Save / Load / Bounce to a present drive (hdd:, usb0:-usb2:, game:) ----------------
+
+enum {
+	PICK_SAVE = 0,
+	PICK_LOAD,
+	PICK_BOUNCE,
+	PICK_ACTIONS,
+	PICK_MAX_FILES = 6, // the rows the picker shows
+};
+
+static const char *const k_pick_title[PICK_ACTIONS] = { "SAVE PROJECT", "LOAD PROJECT", "BOUNCE MASTER & STEMS" };
+static char g_files[PICK_MAX_FILES][64];
+static uint32_t g_file_count;
+
+static bool drive_present(cc_drive_t d)
+{
+	if (d == CC_DRIVE_GAME)
+		return true; // where the app runs from
+	char root[16];
+	snprintf(root, sizeof root, "%s\\", cc_vfs_drive_prefix(d));
+	uint64_t size = 0;
+	bool dir = false;
+	return cc_vfs_stat(root, &size, &dir) && dir;
+}
+
+static void pick_open(cc_ui_t *ui, uint32_t action)
+{
+	ui->pick_open = true;
+	ui->pick_action = action;
+	ui->pick_sel = 0;
+	ui->pick_stage = 0;
+	ui->pick_count = 0;
+	for (uint32_t i = 0; i < cc_project_device_count() && ui->pick_count < 8; i++)
+		if (drive_present(cc_project_device(i)))
+			ui->pick_dev[ui->pick_count++] = (uint8_t)i;
+}
+
+// "Song Name" -> "Song_Name" (FATX-safe base name).
+static void song_file_name(const cc_song_t *s, char *out, size_t n)
+{
+	cc_fatx_name(s->name[0] ? s->name : "Untitled", out, n, 32);
+}
+
+static void list_projects(const char *dir)
+{
+	g_file_count = 0;
+	cc_dir_t d;
+	if (!cc_dir_open(&d, dir))
+		return;
+	cc_dirent_t e;
+	while (g_file_count < PICK_MAX_FILES && cc_dir_next(&d, &e))
+		if (!e.is_dir && (cc_path_has_ext(e.name, ".x360g") || cc_path_has_ext(e.name, ".x360gb")))
+			cc_str_copy(g_files[g_file_count++], sizeof g_files[0], e.name);
+	cc_dir_close(&d);
+}
+
+static uint32_t g_drive_sel; // the drive LOAD's file list (stage 1) came from
+
+static void pick_confirm(cc_ui_t *ui)
+{
+	char dir[CC_PATH_MAX], path[CC_PATH_MAX], msg[160], name[40];
+	if (!ui->pick_count)
+		return;
+	const uint32_t drive = ui->pick_stage ? g_drive_sel : ui->pick_sel;
+	cc_project_device_dir(ui->pick_dev[drive % ui->pick_count], dir, sizeof dir);
+	song_file_name(&ui->song, name, sizeof name);
+	switch (ui->pick_action) {
+	case PICK_SAVE: {
+		const cc_project_result_t r = cc_project_save(&ui->song, dir, name, ui->pick_bundle,
+			ui->pick_bundle ? cc_slot_table() : NULL, path, sizeof path);
+		if (r == CC_PROJECT_OK)
+			cc_fmt(msg, sizeof msg, "Saved %s", path);
+		else
+			cc_fmt(msg, sizeof msg, "Save failed (%s): %s\\%s", cc_project_result_name(r), dir, name);
+		ui->pick_open = false;
+		break;
+	}
+	case PICK_LOAD: {
+		if (ui->pick_stage == 0) {
+			// Stage 1: the drive's projects.
+			list_projects(dir);
+			g_drive_sel = ui->pick_sel;
+			ui->pick_stage = 1;
+			ui->pick_sel = 0;
+			return;
+		}
+		if (!g_file_count)
+			return;
+		cc_path_join(path, sizeof path, dir, g_files[ui->pick_sel % g_file_count]);
+		const cc_project_result_t r = cc_project_load(path, &ui->song, true);
+		if (r == CC_PROJECT_OK) {
+			cc_history_init(); // the old song's history doesn't apply to the loaded one
+			ui->arr_block = 0;
+			ui_publish(ui);
+			cc_fmt(msg, sizeof msg, "Loaded %s", path);
+		} else {
+			cc_fmt(msg, sizeof msg, "Load failed (%s): %s", cc_project_result_name(r), path);
+		}
+		ui->pick_open = false;
+		break;
+	}
+	default: {
+		cc_bounce_opts_t o;
+		cc_bounce_default_opts(&o, &ui->song);
+		cc_path_join(o.dir, sizeof o.dir, dir, "Exports");
+		o.stems = true;
+		if (cc_bounce_start(&ui->song, &o))
+			cc_fmt(msg, sizeof msg, "Bouncing master + 8 stems to %s", o.dir);
+		else
+			snprintf(msg, sizeof msg, "Bounce couldn't start (one already running, or storage not ready)");
+		ui->pick_open = false;
+		break;
+	}
+	}
+	ui_set_status(ui, msg);
+}
+
+void pick_input(cc_ui_t *ui, const cc_pad_state_t *pad)
+{
+	if (cc_pad_pressed(pad, CC_BTN_B)) {
+		if (ui->pick_stage) {
+			ui->pick_stage = 0;
+			ui->pick_sel = g_drive_sel;
+		} else {
+			ui->pick_open = false;
+		}
+		return;
+	}
+	const uint32_t n = ui->pick_stage ? g_file_count : ui->pick_count;
+	if (!ui->pick_stage && (pad->repeat & (CC_BTN_DPAD_LEFT | CC_BTN_DPAD_RIGHT))) {
+		const uint32_t d = (pad->repeat & CC_BTN_DPAD_RIGHT) ? 1u : PICK_ACTIONS - 1u;
+		ui->pick_action = (ui->pick_action + d) % PICK_ACTIONS;
+	}
+	if (n && (pad->repeat & CC_BTN_DPAD_DOWN))
+		ui->pick_sel = (ui->pick_sel + 1) % n;
+	if (n && (pad->repeat & CC_BTN_DPAD_UP))
+		ui->pick_sel = (ui->pick_sel + n - 1) % n;
+	if (cc_pad_pressed(pad, CC_BTN_Y) && ui->pick_action == PICK_SAVE)
+		ui->pick_bundle = !ui->pick_bundle;
+	if (cc_pad_pressed(pad, CC_BTN_A))
+		pick_confirm(ui);
+}
+
+void pick_draw(const cc_ui_t *ui)
+{
+	const float x = 420, y = 200, w = 440, h = 300;
+	ui_modal_frame(x, y, w, h, ui->pick_stage ? "LOAD PROJECT // CHOOSE FILE" : k_pick_title[ui->pick_action % PICK_ACTIONS]);
+	// SAVE | LOAD | BOUNCE tabs (D-pad left / right).
+	for (uint32_t i = 0; i < PICK_ACTIONS; i++) {
+		static const char *const k_tab[PICK_ACTIONS] = { "SAVE", "LOAD", "BOUNCE" };
+		const float tx = x + 20 + (float)i * 136.0f;
+		const bool on = i == ui->pick_action;
+		w_button(tx, y + 46, 128, 26, 6, k_tab[i], CC_FONT_B14, on);
+	}
+	char buf[CC_PATH_MAX + 32];
+	const uint32_t n = ui->pick_stage ? g_file_count : ui->pick_count;
+	if (!n)
+		ui_label_al(CC_FONT_M16, x + w * 0.5f, y + 150, CC_ALIGN_CENTER,
+			ui->pick_stage ? "No .x360g projects on this drive" : "No writable drive found");
+	for (uint32_t i = 0; i < n && i < 6; i++) {
+		const float ry = y + 86 + (float)i * 30.0f;
+		const bool sel = i == ui->pick_sel % (n ? n : 1);
+		if (sel)
+			w_select(x + 16, ry, w - 32, 26, 6, 1.0f);
+		if (ui->pick_stage) {
+			w_icon(CC_ICON_FILE, x + 26, ry + 4, 18, ui_ink());
+			ui_label(CC_FONT_M16, x + 50, ry + 6, g_files[i]);
+		} else {
+			char dir[CC_PATH_MAX], shown[CC_PATH_MAX];
+			cc_project_device_dir(ui->pick_dev[i], dir, sizeof dir);
+			cc_vfs_display(dir, shown, sizeof shown);
+			w_icon(CC_ICON_FOLDER, x + 26, ry + 4, 18, ui_ink());
+			snprintf(buf, sizeof buf, "%s\\%s", shown, ui->pick_action == PICK_BOUNCE ? "Exports\\" : "");
+			ui_label(CC_FONT_M16, x + 50, ry + 6, buf);
+		}
+	}
+	w_divider(x + 16, y + h - 52, w - 32);
+	if (ui->pick_action == PICK_SAVE) {
+		w_checkbox(x + 22, y + h - 40, 12, ui->pick_bundle);
+		ui_label(CC_FONT_R14, x + 40, y + h - 40, "BUNDLE SAMPLES (.X360GB)   [Y]");
+	} else if (ui->pick_action == PICK_BOUNCE) {
+		ui_label(CC_FONT_R14, x + 22, y + h - 40, "48 kHz WAV: MASTER + 8 STEMS");
+	}
+	static const ui_legend_t k_leg[] = { { GLYPH_A, "Select", 0, 0 }, { GLYPH_B, "Back", 0, 0 } };
+	w_legend_size(9.0f);
+	ui_legend_run(k_leg, 2, x + w - 170, y + h - 18, 14, CC_FONT_R14, ui_ink(), ui_ink_shadow());
+	w_legend_size(0);
 }
 
 void arranger_input(cc_ui_t *ui, const cc_pad_state_t *pad)
@@ -70,14 +261,13 @@ void arranger_input(cc_ui_t *ui, const cc_pad_state_t *pad)
 		cc_history_commit(s);
 		ui_publish(ui);
 	}
+	// X: Bounce Export, Y: Save Project - both through the device picker (LEFT / RIGHT there
+	// switches SAVE / LOAD / BOUNCE).
 	if (cc_pad_pressed(pad, CC_BTN_X))
-		ui_set_status(ui, "Bounce export: the offline renderer lands with the Phase 6 exporter");
-	if (cc_pad_pressed(pad, CC_BTN_Y)) {
-		char path[96];
-		cc_ui_quick_save_stub(s, path, sizeof path);
-		snprintf(msg, sizeof msg, "Saved %s", path);
-		ui_set_status(ui, msg);
-	}
+		pick_open(ui, PICK_BOUNCE);
+	if (cc_pad_pressed(pad, CC_BTN_Y))
+		pick_open(ui, PICK_SAVE);
+	(void)msg;
 	if (cc_pad_pressed(pad, CC_BTN_LT) || cc_pad_pressed(pad, CC_BTN_RT)) {
 		cc_chain_block_t *b = &s->chain[ui->arr_block % CC_CHAIN_MAX];
 		const int d = cc_pad_pressed(pad, CC_BTN_RT) ? 1 : -1;
@@ -293,8 +483,23 @@ void scr_arranger_draw(const cc_ui_t *ui, bool content_only)
 			ui_label(CC_FONT_M14, x + 18, ly, "MULTI-TRACK STEMS (8 TRACKS)");
 		} else {
 			float x = 719 + ui_label(CC_FONT_M14, 719, ly, "Progress:") + 8;
-			x += cc_txt(CC_FONT_M14, x, ly, ui_tc(0x2E9A2E, 1.0f, 0x8EFF1A, 1.0f), "[==============]") + 8;
-			ui_label(CC_FONT_M14, x, ly, "BOUNCE EXPORT READY");
+			// The offline bounce's state (storage worker); the render's idle line otherwise.
+			const cc_bounce_status_t *bs = cc_bounce_status();
+			const uint32_t st = ui->demo ? (uint32_t)CC_BOUNCE_IDLE : bs->state;
+			const float f = st == CC_BOUNCE_RUNNING ? cc_bounce_progress() : 1.0f;
+			char bar[17] = "[==============]";
+			for (uint32_t k = 0; k < 14; k++)
+				bar[1 + k] = (float)k < f * 14.0f ? '=' : ' ';
+			x += cc_txt(CC_FONT_M14, x, ly, ui_tc(0x2E9A2E, 1.0f, 0x8EFF1A, 1.0f), bar) + 8;
+			if (st == CC_BOUNCE_RUNNING)
+				snprintf(buf, sizeof buf, "RENDERING %u%%", (unsigned)(f * 100.0f + 0.5f));
+			else if (st == CC_BOUNCE_DONE)
+				snprintf(buf, sizeof buf, "BOUNCE DONE");
+			else if (st == CC_BOUNCE_FAILED || st == CC_BOUNCE_CANCELLED)
+				snprintf(buf, sizeof buf, "BOUNCE %s", st == CC_BOUNCE_FAILED ? "FAILED" : "CANCELLED");
+			else
+				snprintf(buf, sizeof buf, "BOUNCE EXPORT READY");
+			ui_label(CC_FONT_M14, x, ly, buf);
 		}
 	}
 	// Action buttons.

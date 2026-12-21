@@ -19,6 +19,7 @@
 #include "../core/cc_log.h"
 #include "../sequencer/history.h"
 #include "../sequencer/theory.h"
+#include "../storage/project.h"
 #include "ui_internal.h"
 
 static const char *const k_blade_names[CC_BLADE_COUNT] = {
@@ -296,20 +297,13 @@ void ui_play_toggle(cc_ui_t *ui)
 		ui_play(ui, CC_PLAY_PATTERN, ui->song.current_pattern);
 }
 
-bool cc_ui_quick_save_stub(const cc_song_t *song, char *path_out, uint32_t path_size)
+bool cc_ui_quick_save(const cc_song_t *song, char *path_out, uint32_t path_size)
 {
-	// The .x360g writer (storage, Phase 6) replaces this; until then the path it would use is logged
-	// so the Quick Menu flow is complete.
-	char name[33];
-	uint32_t n = 0;
-	for (const char *p = song->name; *p && n < 32; p++)
-		name[n++] = (*p == ' ' || *p == '\\' || *p == ':' || *p == '/') ? '_' : *p;
-	name[n] = 0;
-	snprintf(path_out, path_size, "game:\\Projects\\%s_%08X.x360g", n ? name : "Untitled",
-		(unsigned)(song->seed & 0xFFFFFFFFu));
-	CC_LOGI("quick_save", "stub: would write %s (%.1f BPM, %u chain blocks)", path_out, (double)song->bpm,
-		(unsigned)song->chain_length);
-	return true;
+	// game:\Projects\<song name>.x360g, written synchronously by storage (one small file).
+	const bool ok = cc_project_quick_save(song, path_out, path_size);
+	if (!ok && path_size && !path_out[0])
+		snprintf(path_out, path_size, "%s\\%s.x360g", CC_PROJECT_DIR, song->name[0] ? song->name : "Untitled");
+	return ok;
 }
 
 void ui_switch_view(cc_ui_t *ui, cc_view_t view, cc_transition_t how)
@@ -339,6 +333,7 @@ void cc_blades_init(cc_ui_t *ui)
 	ui->trans_t = 1.0f;
 	ui->qm_sel = CC_QM_UNDO;
 	ui->vault_cat = 2; // GAMES
+	ui->crate_ctl = 3; // TRIM
 	cc_song_init_default(&ui->song);
 	cc_song_exchange_init(&ui->song);
 	cc_history_init();
@@ -570,6 +565,19 @@ bool cc_blades_input(cc_ui_t *ui, const cc_pad_state_t *pad)
 	if (!start)
 		ui->chord_start = false;
 
+	// Modal dialogs take the pad before everything (they handle B / A themselves).
+	if (ui->ip_open) {
+		ip_input(ui, pad);
+		return false;
+	}
+	if (ui->meta_open) {
+		meta_input(ui, pad);
+		return false;
+	}
+	if (ui->pick_open) {
+		pick_input(ui, pad);
+		return false;
+	}
 	// Overlays take the pad first.
 	if (ui->vault_open) {
 		if (start_tap || back_tap || cc_pad_pressed(pad, CC_BTN_B))
@@ -592,6 +600,7 @@ bool cc_blades_input(cc_ui_t *ui, const cc_pad_state_t *pad)
 		ui_end_edit(ui);
 		ui->qm_open = true;
 		ui->qm_sel = CC_QM_UNDO;
+		ui->qm_scroll = 0;
 		return false;
 	}
 	if (start_tap) {
@@ -621,7 +630,9 @@ bool cc_blades_input(cc_ui_t *ui, const cc_pad_state_t *pad)
 	if (cc_pad_pressed(pad, CC_BTN_RS))
 		ui_play_toggle(ui);
 	if (cc_pad_pressed(pad, CC_BTN_B)) {
-		if (ui->playing)
+		if (ui->view == CC_VIEW_SONG_PLAYER && ui->movie_mode)
+			ui->movie_mode = false; // leave the movie sampler for the Chop Lab
+		else if (ui->playing)
 			ui_stop(ui);
 		else if (ui->view == CC_VIEW_SYNTH_RACK)
 			ui_switch_view(ui, CC_VIEW_DRUM_SYNTHS, CC_TRANS_SWEEP);
@@ -651,6 +662,9 @@ void cc_blades_update(cc_ui_t *ui, float dt, const cc_audio_meter_t *meter)
 	ui->time += dt;
 	ui->cursor_idle += dt;
 	cc_ui_data_tick(dt);
+	ui_peers_tick();
+	ui_modals_update(ui, dt);
+	scr_update(ui, dt);
 
 	// Transitions and overlays.
 	if (ui->transition != CC_TRANS_NONE) {
@@ -784,6 +798,7 @@ void cc_blades_draw(const cc_ui_t *ui)
 		if (ui->toast_t > 0.0f)
 			toast_draw(ui);
 		cc_r_reset_layer();
+		ui_modals_draw(ui);
 		return;
 	}
 
@@ -861,4 +876,5 @@ void cc_blades_draw(const cc_ui_t *ui)
 	if (ui->toast_t > 0.0f)
 		toast_draw(ui);
 	cc_r_reset_layer();
+	ui_modals_draw(ui);
 }

@@ -23,6 +23,7 @@
 #define CC_CHOP_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "../audio/sampler.h"
@@ -99,6 +100,11 @@ const int16_t *cc_lab_region(const cc_chop_lab_t *lab, uint32_t *frames);
 // Exports the (stretched, transposed) region into a sampler slot and makes it live (from_worker:
 // queued for Core 0's cc_slot_flush, see sample_mem.h).
 bool cc_lab_export(cc_chop_lab_t *lab, uint32_t slot, bool from_worker);
+// As cc_lab_export; with cache_name (worker only) the exported PCM is also written to the clip cache
+// (peer_media.h, cc_clip_cache_write) and tagged as the slot's source file. cache_path (may be NULL)
+// receives the cache file ("" if the write failed: the export itself still succeeds).
+bool cc_lab_export_ex(cc_chop_lab_t *lab, uint32_t slot, bool from_worker, const char *cache_name, char *cache_path,
+	size_t cache_path_size);
 // Points a drum track (0..4) at a slot with the USER WAV kit, loop as set. False for melodic tracks.
 bool cc_lab_assign(cc_song_t *song, uint32_t track, uint32_t slot, bool loop);
 // Min/max envelope of the source region for the slicer's waveform (columns values each, -1..1).

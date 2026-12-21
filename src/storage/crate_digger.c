@@ -5,6 +5,7 @@
 
 #include "../audio/dsp_drumkit.h"
 #include "../core/cc_log.h"
+#include "peer_media.h"
 #include "sample_mem.h"
 #include "wav.h"
 #include "worker.h"
@@ -26,6 +27,7 @@ static cc_crate_bank_view_t g_bank_a, g_bank_b;
 static cc_crate_bank_view_t *g_bank = &g_bank_a, *g_bank_back = &g_bank_b;
 static cc_chop_lab_t g_lab;
 static bool g_lab_ready;
+static char g_lab_path[CC_PATH_MAX]; // where the lab source was decoded from (peer drive, rip, ...)
 static char g_status[96] = "Select a title and press A to browse its audio";
 
 typedef enum { JOB_NONE = 0, JOB_BROWSE, JOB_BANK, JOB_LOAD, JOB_STRETCH, JOB_EXPORT } job_type_t;
@@ -39,6 +41,9 @@ static struct {
 	bool ok;
 	char msg[96];
 	uint32_t frames, channels, rate;
+	bool cache;                    // export: also write the clip cache (remote / fresh-rip source)
+	char cache_name[64];
+	char cache_path[CC_PATH_MAX];  // worker -> Core 0: the cache file written ("" if none)
 } g_job;
 static uint32_t g_job_done; // worker -> Core 0 (release/acquire)
 static bool g_busy;
@@ -321,9 +326,15 @@ static void job_main(void *context)
 			(double)g_job.bpm);
 		break;
 	case JOB_EXPORT:
-		g_job.ok = cc_lab_export(&g_lab, g_job.slot, true);
-		snprintf(g_job.msg, sizeof g_job.msg, g_job.ok ? "Slice exported to slot %u" : "Slot memory full (slot %u)",
-			(unsigned)g_job.slot);
+		g_job.cache_path[0] = 0;
+		g_job.ok = cc_lab_export_ex(&g_lab, g_job.slot, true, g_job.cache ? g_job.cache_name : NULL, g_job.cache_path,
+			sizeof g_job.cache_path);
+		if (g_job.ok && g_job.cache)
+			snprintf(g_job.msg, sizeof g_job.msg, g_job.cache_path[0] ? "Slice in slot %u, cached locally" :
+				"Slice in slot %u (cache write failed)", (unsigned)g_job.slot);
+		else
+			snprintf(g_job.msg, sizeof g_job.msg, g_job.ok ? "Slice exported to slot %u" : "Slot memory full (slot %u)",
+				(unsigned)g_job.slot);
 		break;
 	default:
 		break;
@@ -376,6 +387,11 @@ bool cc_crate_poll(void)
 		g_list_back = t;
 		g_list->generation = g_list_back->generation + 1;
 		g_bank->open = false;
+		// Peer items are listed by id ("1A2B3C4D.wav"): show the catalogue title instead (Core 0:
+		// the peer's library lives here).
+		for (uint32_t i = 0; i < g_list->count; i++)
+			if (cc_vfs_drive_of(g_list->files[i].path) == CC_DRIVE_PEER)
+				cc_peer_media_title(g_list->files[i].path, g_list->files[i].name, sizeof g_list->files[i].name);
 		break;
 	}
 	case JOB_BANK:
@@ -390,6 +406,7 @@ bool cc_crate_poll(void)
 		if (g_job.ok) {
 			cc_lab_set_source(&g_lab, cc_sample_regions()->lab_source, g_job.frames, g_job.channels, g_job.rate,
 				g_job.name);
+			cc_str_copy(g_lab_path, sizeof g_lab_path, g_job.path);
 			g_lab_ready = true;
 		}
 		break;
@@ -482,6 +499,16 @@ bool cc_crate_load_path(const char *path, uint32_t entry_index)
 	return start_load(path, entry_index, cc_path_basename(path));
 }
 
+bool cc_crate_load_path_named(const char *path, uint32_t entry_index, const char *name)
+{
+	return start_load(path, entry_index, name && name[0] ? name : cc_path_basename(path));
+}
+
+const char *cc_crate_lab_source_path(void)
+{
+	return g_lab_ready ? g_lab_path : "";
+}
+
 bool cc_crate_stretch(float target_bpm)
 {
 	if (!g_lab_ready)
@@ -495,12 +522,13 @@ bool cc_crate_preview(void)
 	if (!g_lab_ready)
 		return false;
 	g_job.slot = CC_CRATE_PREVIEW_SLOT;
+	g_job.cache = false; // auditions are never cached
 	return submit(JOB_EXPORT);
 }
 
 int32_t cc_crate_assign(cc_song_t *song, uint32_t track)
 {
-	if (!g_lab_ready || !song || track >= CC_DRUMKIT_TRACKS)
+	if (!g_lab_ready || !song || track >= CC_DRUMKIT_TRACKS || cc_storage_movie_assign_busy())
 		return -1;
 	const cc_track_t *t = &song->tracks[track];
 	uint32_t slot = (t->kit == CC_KIT_USER_WAV && t->sample_slot < CC_CRATE_PREVIEW_SLOT) ? t->sample_slot :
@@ -508,6 +536,10 @@ int32_t cc_crate_assign(cc_song_t *song, uint32_t track)
 	if (slot >= CC_CRATE_PREVIEW_SLOT)
 		return -1;
 	g_job.slot = slot;
+	// A slice from a peer, a disc or a fresh rip is also written to the clip cache, so the project
+	// re-opens without the source (peer_media.h).
+	g_job.cache = cc_clip_should_cache(g_lab_path);
+	cc_str_copy(g_job.cache_name, sizeof g_job.cache_name, g_lab.name);
 	if (!submit(JOB_EXPORT))
 		return -1;
 	// The track points at the slot now; the audio arrives when the export finishes (the engine

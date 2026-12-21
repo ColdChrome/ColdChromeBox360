@@ -446,7 +446,14 @@ void scr_footer_draw(const cc_ui_t *ui, cc_view_t view)
 		ui_legends(k_foot_seq, 8, CC_FONT_R15, rgb(0xFFFFFF), rgba(0x0A1A22, 0.55f));
 		break;
 	case CC_VIEW_CRATE_DIGGER: {
-		ui_legends(k_foot_crate, 7, CC_FONT_M16, ink, sh);
+		if (ui->crate_net) {
+			ui_legend_t l[7];
+			memcpy(l, k_foot_crate, sizeof l);
+			l[2].text = "Save to Local HDD";
+			ui_legends(l, 7, CC_FONT_M16, ink, sh);
+		} else {
+			ui_legends(k_foot_crate, 7, CC_FONT_M16, ink, sh);
+		}
 		ui_label_al(CC_FONT_M16, 1165, 656, CC_ALIGN_RIGHT, "COLDCHROMEBOX 360");
 		ui_label_al(CC_FONT_M15, 1165, 680, CC_ALIGN_RIGHT, "v1.0");
 		w_orb(1192, 672, 18);
@@ -455,7 +462,24 @@ void scr_footer_draw(const cc_ui_t *ui, cc_view_t view)
 	case CC_VIEW_SONG_PLAYER:
 		footer_bar(232, 672);
 		w_legend_size(9.0f);
-		ui_legends(k_foot_song, 8, CC_FONT_R13, ink, sh);
+		if (ui->movie_mode) {
+			static const ui_legend_t k_movie[] = {
+				{ GLYPH_LT_RT, "Reverse / Forward Scrub", 0, 0 }, { GLYPH_X, "Mark IN", 0, 0 }, { GLYPH_Y, "Mark OUT", 0, 0 },
+				{ GLYPH_A, "Bounce IN-OUT to Sampler", 0, 0 }, { GLYPH_B, "Exit Movie Sampler", 0, 0 },
+				{ GLYPH_LB_RB, "Switch Blades", 0, 0 },
+			};
+			ui_label(CC_FONT_R13, 242, 688, "D-PAD Frame Step");
+			ui_legend_run(k_movie, 6, 362, 694, 14, CC_FONT_R13, ink, sh);
+		} else if (ui->song_net) {
+			static const ui_legend_t k_net[] = {
+				{ GLYPH_A, "Play / Stop Stream", 0, 0 }, { GLYPH_X, "Save to Local HDD", 0, 0 },
+				{ GLYPH_Y, "Add Console by IP", 0, 0 }, { GLYPH_LS, "Disc & Playlist", 0, 0 }, { GLYPH_B, "Stop/Back", 0, 0 },
+				{ GLYPH_LB_RB, "Switch Blades", 0, 0 }, { GLYPH_ORB, "COLDCHROMEBOX 360 v1.0", 0, 0 },
+			};
+			ui_legend_run(k_net, 7, 232, 694, 14, CC_FONT_R13, ink, sh);
+		} else {
+			ui_legends(k_foot_song, 8, CC_FONT_R13, ink, sh);
+		}
 		w_legend_size(0);
 		break;
 	case CC_VIEW_DRUM_SYNTHS:
@@ -490,6 +514,12 @@ void scr_footer_draw(const cc_ui_t *ui, cc_view_t view)
 }
 
 // --- Input routing ---------------------------------------------------------------------------------------
+
+void scr_update(cc_ui_t *ui, float dt)
+{
+	crate_update(ui);
+	song_update(ui, dt);
+}
 
 void scr_input(cc_ui_t *ui, const cc_pad_state_t *pad)
 {

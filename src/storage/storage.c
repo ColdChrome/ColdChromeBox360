@@ -8,6 +8,7 @@
 #include "crate_digger.h"
 #include "disc_ripper.h"
 #include "movie_player.h"
+#include "peer_media.h"
 #include "project.h"
 #include "sample_mem.h"
 #include "vault.h"
@@ -24,10 +25,12 @@ bool cc_storage_init_with(cc_arena_t *sample_arena)
 		CC_LOGE("storage", "sample RAM unavailable: Chop Lab, slots and movie sampler disabled");
 	ok = cc_worker_start(cc_storage_worker(), "storage") && ok;
 	ok = cc_worker_start(cc_ripper_worker(), "ripper") && ok;
+	ok = cc_worker_start(cc_stream_worker(), "stream") && ok;
 	cc_crate_init();
 	cc_movie();
 	cc_browser_init();      // queues the index cache load (a scan follows if there is none)
 	cc_ripper_probe_disc(); // what's in the tray, on the ripper worker
+	cc_peer_media_init();   // publishes the (empty) shareable catalogue; rebuilt as the index loads
 	g_started = true;
 	CC_LOGI("storage", "started (%s)", ok ? "ok" : "degraded");
 	return ok;
@@ -45,6 +48,8 @@ void cc_storage_shutdown(void)
 	cc_browser_cancel();
 	cc_ripper_cancel();
 	cc_bounce_cancel();
+	cc_peer_media_shutdown(); // stops streamed playback
+	cc_worker_stop(cc_stream_worker());
 	cc_worker_stop(cc_storage_worker());
 	cc_worker_stop(cc_ripper_worker());
 	g_started = false;
@@ -168,6 +173,7 @@ void cc_storage_tick(void)
 	if (cc_crate_poll())
 		g_file_first = g_file_first < cc_storage_file_total() ? g_file_first : 0;
 	cc_movie_poll();
+	cc_peer_media_tick(); // peer catalogue, remote open chains, movie scrub audio
 	cc_ripper_disc();
 	refresh_ui();
 }
@@ -200,6 +206,12 @@ static void fill_crate(cc_ui_data_t *d)
 	char disp[CC_PATH_MAX];
 	if (cc_browser_busy()) {
 		CC_FMT(s_storage, sizeof s_storage, "Scanning %s (%u found)", p->current, (unsigned)p->items);
+	} else if (l->folder[0] && cc_vfs_drive_of(l->folder) == CC_DRIVE_PEER) {
+		// A remote item opened in the Crate Digger: "PEER CHROMEKID\Halo 3 OST.xwb".
+		char label[48], title[64];
+		cc_peer_media_label(l->folder, label, sizeof label);
+		cc_peer_media_title(l->folder, title, sizeof title);
+		CC_FMT(s_storage, sizeof s_storage, "%s\\%s", label, title);
 	} else if (l->folder[0]) {
 		cc_vfs_display(l->folder, disp, sizeof disp);
 		CC_FMT(s_storage, sizeof s_storage, "%s\\", disp);

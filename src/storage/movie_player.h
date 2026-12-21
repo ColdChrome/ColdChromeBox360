@@ -13,9 +13,11 @@
 //     tape-like slew, D-pad steps of one video frame, IN/OUT markers, and the IN-OUT slice bounced
 //     into a sampler slot (sample_mem.h) - reversed when OUT is before IN.
 // Not in this release: MPEG-2 video decoding (no picture; the player is audio-only) and the
-// "video loop for visualizer". cc_movie_render produces the scrubbed audio at 48 kHz; feeding it to
-// the speakers needs an engine input (audio_thread.h has none yet), so the UI currently auditions
-// the scrub position by bouncing to the preview slot.
+// "video loop for visualizer". cc_movie_render produces the scrubbed audio at 48 kHz; with
+// cc_storage_movie_monitor(true) (peer_media.h) Core 0 feeds it into the engine's stream input
+// (audio_thread.h, cc_audio_stream_write) every frame, ~50 ms ahead, so scrubbing is audible live.
+// cc_storage_movie_assign bounces IN-OUT to a Groovebox track through the cached assign path.
+// The path may be on a peer drive ("peer2:\1A2B3C4D.vob"): loading runs on the worker.
 #ifndef CC_MOVIE_PLAYER_H
 #define CC_MOVIE_PLAYER_H
 

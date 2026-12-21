@@ -26,6 +26,7 @@
 #include "storage/file_browser.h"
 #include "storage/meta_json.h"
 #include "storage/movie_player.h"
+#include "storage/peer_media.h"
 #include "storage/project.h"
 #include "storage/sample_mem.h"
 #include "storage/storage.h"
@@ -1697,6 +1698,677 @@ static void test_storage_provider(void)
 	cc_storage_shutdown();
 }
 
+// --- Peer media: fake peer backend --------------------------------------------------------------------
+// peer_stream.c (io_net) may be a stub here: the vfs peer drive is pointed at an in-memory "remote
+// console" instead (cc_vfs_set_peer_backend), with its library supplied through cc_peer_media_set_hooks.
+typedef struct {
+	uint32_t slot, id;
+	const uint8_t *data;
+	size_t size;
+} fake_item_t;
+
+static fake_item_t g_fake[8];
+static uint32_t g_fake_count, g_fake_reads;
+static bool g_fake_down; // the peer went away
+
+static const fake_item_t *fake_find(uint32_t slot, uint32_t id)
+{
+	for (uint32_t i = 0; i < g_fake_count && !g_fake_down; i++)
+		if (g_fake[i].slot == slot && g_fake[i].id == id)
+			return &g_fake[i];
+	return NULL;
+}
+
+static int64_t fake_read_at(uint32_t slot, uint32_t id, uint64_t off, void *buf, size_t n)
+{
+	const fake_item_t *it = fake_find(slot, id);
+	__atomic_add_fetch(&g_fake_reads, 1, __ATOMIC_RELAXED);
+	if (!it || off > it->size)
+		return -1;
+	const size_t take = it->size - off < n ? (size_t)(it->size - off) : n;
+	memcpy(buf, it->data + off, take);
+	return (int64_t)take;
+}
+
+static bool fake_size(uint32_t slot, uint32_t id, uint64_t *size)
+{
+	const fake_item_t *it = fake_find(slot, id);
+	if (it)
+		*size = it->size;
+	return it != NULL;
+}
+
+static void fake_add(uint32_t slot, uint32_t id, const void *data, size_t size)
+{
+	for (uint32_t i = 0; i < g_fake_count; i++)
+		if (g_fake[i].slot == slot && g_fake[i].id == id) {
+			g_fake[i].data = data;
+			g_fake[i].size = size;
+			return;
+		}
+	g_fake[g_fake_count++] = (fake_item_t){ slot, id, (const uint8_t *)data, size };
+}
+
+static cc_peer_catalog_t g_fake_lib;
+
+static const cc_peer_catalog_t *fake_library(uint32_t slot)
+{
+	return slot == 1 ? &g_fake_lib : NULL;
+}
+
+static bool fake_handle(uint32_t slot, char *out, size_t cap)
+{
+	if (slot != 1)
+		return false;
+	cc_str_copy(out, cap, "CHROMEKID");
+	return true;
+}
+
+static void lib_add(uint32_t id, cc_share_cat_t cat, const char *title, const char *ext, size_t size)
+{
+	cc_peer_item_t *it = &g_fake_lib.items[g_fake_lib.count++];
+	memset(it, 0, sizeof *it);
+	it->id = id;
+	it->category = (uint8_t)cat;
+	it->size = size;
+	cc_str_copy(it->title, sizeof it->title, title);
+	cc_str_copy(it->ext, sizeof it->ext, ext);
+}
+
+static uint8_t g_peer_blob[600 * 1024];
+
+static void test_peer_vfs(void)
+{
+	char p[CC_PATH_MAX];
+	uint32_t slot = 9, id = 0;
+	cc_peer_media_path(2, 0x1A2B3C4Du, ".vob", p, sizeof p);
+	EXPECT(!strcmp(p, "peer2:\\1A2B3C4D.vob"));
+	EXPECT(cc_peer_media_parse(p, &slot, &id) && slot == 2 && id == 0x1A2B3C4Du);
+	EXPECT(cc_peer_media_parse("PEER7:/deadbeef.wav", &slot, &id) && slot == 7 && id == 0xDEADBEEFu);
+	EXPECT(!cc_peer_media_parse("peer8:\\1A2B3C4D.vob", &slot, &id));
+	EXPECT(!cc_peer_media_parse("hdd:\\1A2B3C4D.vob", &slot, &id));
+	EXPECT(!cc_peer_media_parse("peer1:\\XYZ", &slot, &id));
+	EXPECT(!cc_peer_media_parse("peer1:\\1A2B3C4D\\x.wav", &slot, &id));
+	EXPECT(cc_vfs_drive_of("Peer3:\\00000001.wav") == CC_DRIVE_PEER);
+	EXPECT(cc_vfs_drive_of("hdd:\\x") == CC_DRIVE_HDD); // the local drives are unchanged
+	EXPECT(cc_vfs_normalize("PEER2:/1a2b3c4d.vob", p, sizeof p) && !strcmp(p, "peer2:\\1a2b3c4d.vob"));
+	cc_vfs_display("peer2:\\1A2B3C4D.vob", p, sizeof p);
+	EXPECT(!strcmp(p, "PEER2:\\1A2B3C4D.vob"));
+	EXPECT(!cc_vfs_native("peer2:\\1A2B3C4D.vob", p, sizeof p));
+
+	// A 600 KB remote item read back through random preads, sequential reads and seeks.
+	for (size_t i = 0; i < sizeof g_peer_blob; i++)
+		g_peer_blob[i] = (uint8_t)(i * 131u + (i >> 9));
+	g_fake_count = 0;
+	g_fake_down = false;
+	fake_add(1, 0xAB, g_peer_blob, sizeof g_peer_blob);
+	cc_vfs_set_peer_backend(fake_read_at, fake_size);
+	cc_file_t f;
+	EXPECT(cc_file_open_read(&f, "peer1:\\000000AB.bin"));
+	EXPECT(cc_file_size(&f) == sizeof g_peer_blob);
+	static uint8_t got[200 * 1024];
+	uint32_t bad = 0;
+	const uint32_t reads0 = g_fake_reads;
+	for (uint32_t k = 0; k < 2000; k++) {
+		// Mostly small reads clustered like a demuxer's, some large, some past the end.
+		const uint64_t off = (k % 7 == 0) ? rnd() % (sizeof g_peer_blob + 1000) : (k * 1237u) % sizeof g_peer_blob;
+		const size_t n = (k % 13 == 0) ? 1 + rnd() % sizeof got : 1 + rnd() % 3000;
+		const size_t r = cc_file_pread(&f, got, n, off);
+		const size_t expect = off >= sizeof g_peer_blob ? 0 : (sizeof g_peer_blob - off < n ? sizeof g_peer_blob - off : n);
+		bad += r != expect || (r && memcmp(got, g_peer_blob + off, r) != 0);
+	}
+	EXPECT(bad == 0);
+	EXPECT(g_fake_reads - reads0 < 1000); // the read-ahead window serves most small reads
+	EXPECT(cc_file_seek(&f, 100));
+	size_t seq = 0;
+	bool same = true;
+	for (;;) {
+		const size_t r = cc_file_read(&f, got, 777);
+		if (!r)
+			break;
+		same = same && !memcmp(got, g_peer_blob + 100 + seq, r);
+		seq += r;
+	}
+	EXPECT(same && seq == sizeof g_peer_blob - 100);
+	cc_file_close(&f);
+	EXPECT(f.fd == -1);
+
+	// Read-only drive: every write path fails, a peer item is never a directory.
+	uint64_t size = 0;
+	bool is_dir = true;
+	EXPECT(cc_vfs_stat("peer1:\\000000AB.bin", &size, &is_dir) && size == sizeof g_peer_blob && !is_dir);
+	EXPECT(!cc_vfs_stat("peer1:\\000000AC.bin", &size, &is_dir)); // not in the library
+	EXPECT(!cc_file_open_read(&f, "peer1:\\000000AC.bin"));
+	EXPECT(!cc_file_create(&f, "peer1:\\000000AB.bin"));
+	EXPECT(!cc_vfs_write_atomic("peer1:\\000000AB.bin", "x", 1));
+	EXPECT(!cc_vfs_mkdirs("peer1:\\folder"));
+	EXPECT(!cc_vfs_remove("peer1:\\000000AB.bin"));
+	EXPECT(!cc_vfs_rename_replace("peer1:\\000000AB.bin", "hdd:\\x.bin"));
+	cc_dir_t d;
+	EXPECT(!cc_dir_open(&d, "peer1:\\"));
+
+	// Core 0 and Core 1 are refused (blocking network I/O); Core 2 is fine.
+	cc_vfs_peer_simulate_hw(0);
+	EXPECT(!cc_vfs_peer_io_allowed() && !cc_file_open_read(&f, "peer1:\\000000AB.bin") &&
+		!cc_vfs_stat("peer1:\\000000AB.bin", NULL, NULL));
+	cc_vfs_peer_simulate_hw(2);
+	EXPECT(!cc_file_open_read(&f, "peer1:\\000000AB.bin"));
+	cc_vfs_peer_simulate_hw(4);
+	EXPECT(cc_file_open_read(&f, "peer1:\\000000AB.bin"));
+	cc_file_close(&f);
+	cc_vfs_peer_simulate_hw(-1);
+
+	// The fixed table: CC_VFS_PEER_FILES at once, then a close frees one.
+	cc_file_t fs[CC_VFS_PEER_FILES + 1];
+	uint32_t opened = 0;
+	for (uint32_t i = 0; i < CC_VFS_PEER_FILES + 1; i++)
+		opened += cc_file_open_read(&fs[i], "peer1:\\000000AB.bin");
+	EXPECT(opened == CC_VFS_PEER_FILES);
+	cc_file_close(&fs[0]);
+	EXPECT(cc_file_open_read(&fs[0], "peer1:\\000000AB.bin"));
+	for (uint32_t i = 0; i < CC_VFS_PEER_FILES; i++)
+		cc_file_close(&fs[i]);
+	// The peer drops off: reads fail cleanly.
+	EXPECT(cc_file_open_read(&f, "peer1:\\000000AB.bin"));
+	g_fake_down = true;
+	EXPECT(cc_file_pread(&f, got, 100, 300000) == 0);
+	g_fake_down = false;
+	cc_file_close(&f);
+}
+
+// Remote copies of local files decode exactly like the local ones (the loaders run unchanged).
+static uint8_t g_rwav[400 * 1024], g_rwav24[200 * 1024], g_rvob[64 * 2048], g_rx36g[CC_X36G_MAX_BYTES], g_rxwb[1 << 15];
+static size_t g_rwav_n, g_rwav24_n, g_rvob_n, g_rx36g_n, g_rxwb_n;
+static int16_t g_dec_local[2 * 100000], g_dec_remote[2 * 100000];
+
+static size_t build_wav(uint8_t *out, size_t cap, uint32_t frames, uint32_t ch, uint32_t rate, uint16_t bits, uint32_t seed)
+{
+	const uint32_t bps = bits / 8u, bytes = frames * ch * bps;
+	if (CC_WAV_HEADER_BYTES + bytes > cap)
+		return 0;
+	cc_wav_write_header(out, rate, (uint16_t)ch, bits, bytes);
+	g_rng = seed;
+	for (uint32_t i = 0; i < frames * ch; i++) {
+		const uint32_t v = rnd();
+		for (uint32_t b = 0; b < bps; b++)
+			out[CC_WAV_HEADER_BYTES + i * bps + b] = (uint8_t)(v >> (8 * b));
+	}
+	return CC_WAV_HEADER_BYTES + bytes;
+}
+
+static void build_remote_media(void)
+{
+	g_rwav_n = build_wav(g_rwav, sizeof g_rwav, 96000, 2, 48000, 16, 0xC0FFEEu);
+	g_rwav24_n = build_wav(g_rwav24, sizeof g_rwav24, 30000, 2, 44100, 24, 0xBEEFu);
+	// VOB: LPCM packs (frames straddle packets) with video packs between.
+	static uint8_t lp[40 * 2013];
+	for (uint32_t i = 0; i < sizeof lp / 4; i++) {
+		cc_wr_be16(lp + 4 * i, (uint16_t)(int16_t)(i * 5));
+		cc_wr_be16(lp + 4 * i + 2, (uint16_t)(int16_t)(7 - (int32_t)i));
+	}
+	size_t left = sizeof lp;
+	g_rvob_n = 0;
+	for (uint32_t k = 0; k < 40; k++) {
+		g_rvob_n += vob_pack(g_rvob + g_rvob_n, 0, lp + (sizeof lp - left), &left);
+		if (k % 4 == 0)
+			g_rvob_n += vob_pack(g_rvob + g_rvob_n, 2, NULL, NULL);
+	}
+	static int16_t st[800];
+	for (int i = 0; i < 800; i++)
+		st[i] = (int16_t)(i * 33);
+	g_rxwb_n = make_xwb_x360(g_rxwb, st, 400, false);
+}
+
+static void test_peer_decode(void)
+{
+	build_remote_media();
+	g_fake_count = 0;
+	fake_add(1, 0x100, g_rwav, g_rwav_n);
+	fake_add(1, 0x101, g_rwav24, g_rwav24_n);
+	fake_add(1, 0x102, g_rvob, g_rvob_n);
+	fake_add(1, 0x104, g_rxwb, g_rxwb_n);
+	EXPECT(put_file("game:\\PeerTest\\src.wav", g_rwav, g_rwav_n));
+	EXPECT(put_file("game:\\PeerTest\\src24.wav", g_rwav24, g_rwav24_n));
+	EXPECT(put_file("game:\\PeerTest\\movie.vob", g_rvob, g_rvob_n));
+	EXPECT(put_file("game:\\PeerTest\\bank.xwb", g_rxwb, g_rxwb_n));
+	char msg[96];
+	uint32_t chl = 0, chr = 0, rl = 0, rr = 0;
+	const uint32_t cap = sizeof g_dec_local / 2;
+	// 16-bit and 24-bit WAV: the Crate Digger decode (the Chop Lab's source) is byte-exact.
+	uint32_t fl = cc_crate_decode_file("game:\\PeerTest\\src.wav", 0, g_dec_local, cap, &chl, &rl, msg, sizeof msg);
+	uint32_t fr = cc_crate_decode_file("peer1:\\00000100.wav", 0, g_dec_remote, cap, &chr, &rr, msg, sizeof msg);
+	EXPECT(fl == 96000 && fr == fl && chl == chr && rl == rr && !memcmp(g_dec_local, g_dec_remote, (size_t)fl * chl * 2));
+	fl = cc_crate_decode_file("game:\\PeerTest\\src24.wav", 0, g_dec_local, cap, &chl, &rl, msg, sizeof msg);
+	fr = cc_crate_decode_file("peer1:\\00000101.wav", 0, g_dec_remote, cap, &chr, &rr, msg, sizeof msg);
+	EXPECT(fl == 30000 && fr == fl && rr == 44100 && !memcmp(g_dec_local, g_dec_remote, (size_t)fl * chl * 2));
+	// Wave bank: same entries, same decode.
+	static cc_crate_bank_view_t bl, br;
+	EXPECT(cc_crate_read_bank("game:\\PeerTest\\bank.xwb", &bl) && cc_crate_read_bank("peer1:\\00000104.xwb", &br));
+	EXPECT(bl.count == br.count && bl.count > 0 && !memcmp(bl.entries, br.entries, bl.count * sizeof bl.entries[0]));
+	fl = cc_crate_decode_file("game:\\PeerTest\\bank.xwb", 0, g_dec_local, cap, &chl, &rl, msg, sizeof msg);
+	fr = cc_crate_decode_file("peer1:\\00000104.xwb", 0, g_dec_remote, cap, &chr, &rr, msg, sizeof msg);
+	EXPECT(fl > 0 && fr == fl && !memcmp(g_dec_local, g_dec_remote, (size_t)fl * chl * 2));
+	// Single remote file browses as itself.
+	static cc_crate_listing_t lst;
+	EXPECT(cc_crate_list_folder("peer1:\\00000100.wav", &lst) && lst.count == 1 && lst.files[0].decodable &&
+		lst.files[0].frames == 96000);
+	// VOB: the LPCM probe and decode run unchanged on the peer drive.
+	static cc_movie_t ml, mr;
+	cc_movie_init(&ml, g_dec_local, cap);
+	cc_movie_init(&mr, g_dec_remote, cap);
+	EXPECT(cc_movie_load_vob(&ml, "game:\\PeerTest\\movie.vob", 0.0f));
+	EXPECT(cc_movie_load_vob(&mr, "peer1:\\00000102.vob", 0.0f));
+	EXPECT(mr.frames == 40 * 2013 / 4 && mr.frames == ml.frames && mr.rate == 48000 && mr.channels == 2 &&
+		!memcmp(ml.pcm, mr.pcm, (size_t)mr.frames * 4) && mr.pcm[2] == 5 && mr.pcm[3] == 6);
+	EXPECT(cc_movie_load_vob(&mr, "peer1:\\00000102.vob", 0.1f) && mr.pcm[0] == (int16_t)(4800 * 5));
+	// .x360g project.
+	make_test_song(&g_song);
+	char path[CC_PATH_MAX];
+	EXPECT(cc_project_save(&g_song, "game:\\PeerTest", "remote song", false, NULL, path, sizeof path) == CC_PROJECT_OK);
+	EXPECT(cc_vfs_read_all(path, g_rx36g, sizeof g_rx36g, &g_rx36g_n));
+	fake_add(1, 0x103, g_rx36g, g_rx36g_n);
+	memset(&g_song2, 0, sizeof g_song2);
+	EXPECT(cc_project_load("peer1:\\00000103.x360g", &g_song2, false) == CC_PROJECT_OK && songs_equal(&g_song, &g_song2));
+	EXPECT(cc_project_load("peer1:\\00000199.x360g", &g_song2, false) == CC_PROJECT_ERR_IO);
+}
+
+// The shareable catalogue built from the crawler's index of the temp tree.
+static cc_peer_catalog_t g_cat_test;
+
+static const cc_peer_item_t *cat_find(const cc_peer_catalog_t *c, const char *path)
+{
+	for (uint32_t i = 0; i < c->count; i++)
+		if (cc_str_ieq(c->items[i].path, path))
+			return &c->items[i];
+	return NULL;
+}
+
+static void test_peer_catalog(void)
+{
+	cc_scan_config_t cfg;
+	cc_scan_config_default(&cfg);
+	EXPECT(cc_scan_run(&cfg, &g_ix, NULL, NULL));
+	EXPECT(put_file("hdd:\\Music\\Album1\\cover.jpg", "JPG", 3));
+	EXPECT(cc_scan_run(&cfg, &g_ix, NULL, NULL));
+	EXPECT(cc_peer_catalog_build(&g_ix, &g_cat_test) == g_cat_test.count && g_cat_test.count > 0);
+	uint32_t per[CC_SHARE_COUNT] = { 0 }, bad_id = 0, dup = 0;
+	for (uint32_t i = 0; i < g_cat_test.count; i++) {
+		const cc_peer_item_t *it = &g_cat_test.items[i];
+		per[it->category < CC_SHARE_COUNT ? it->category : 0]++;
+		bad_id += it->id != cc_crc32(it->path, strlen(it->path)) || !it->size || !it->title[0] || it->ext[0] != '.';
+		for (uint32_t k = 0; k < i; k++)
+			dup += g_cat_test.items[k].id == it->id;
+		// Never a game, an executable or a skipped system folder.
+		EXPECT(!cc_path_has_ext(it->path, ".xex") && !cc_path_has_ext(it->path, ".xbe") && !strstr(it->path, "\\Cache\\") &&
+			!cc_path_has_ext(it->path, ".mp3"));
+	}
+	EXPECT(bad_id == 0 && dup == 0);
+	EXPECT(per[CC_SHARE_MUSIC] >= 2 && per[CC_SHARE_VIDEO] == 1 && per[CC_SHARE_SAMPLES] >= 2 && per[CC_SHARE_PROJECTS] >= 3);
+	// Album tracks: MUSIC, titled by album, artist from meta.json, the album's cover.
+	const cc_peer_item_t *t1 = cat_find(&g_cat_test, "hdd:\\Music\\Album1\\01.wav");
+	EXPECT(t1 && t1->category == CC_SHARE_MUSIC && !strcmp(t1->title, "Lofi Album - 01") && !strcmp(t1->artist, "DJ") &&
+		!strcmp(t1->ext, ".wav") && t1->has_cover && !strcmp(t1->cover_path, "hdd:\\Music\\Album1\\cover.jpg") &&
+		t1->rate > 0 && t1->duration_ms > 0);
+	// One-shots and banks: SAMPLES.
+	const cc_peer_item_t *os = cat_find(&g_cat_test, "hdd:\\Samples\\one_shot.wav");
+	EXPECT(os && os->category == CC_SHARE_SAMPLES && !strcmp(os->title, "one_shot") && !os->has_cover);
+	const cc_peer_item_t *bk = cat_find(&g_cat_test, "hdd:\\Samples\\bank.xwb");
+	EXPECT(bk && bk->category == CC_SHARE_SAMPLES && !strcmp(bk->ext, ".xwb"));
+	// The DVD rip's main title VOB (not the menu), titled by its folder.
+	const cc_peer_item_t *dvd = cat_find(&g_cat_test, "dvd:\\Movies\\Concert\\VIDEO_TS\\VTS_01_1.VOB");
+	EXPECT(dvd && dvd->category == CC_SHARE_VIDEO && !strcmp(dvd->title, "Concert") && !strcmp(dvd->ext, ".vob"));
+	// Projects from the device picker's folders and game:\Projects.
+	uint32_t projects = 0;
+	for (uint32_t i = 0; i < g_cat_test.count; i++)
+		if (g_cat_test.items[i].category == CC_SHARE_PROJECTS)
+			projects += cc_path_has_ext(g_cat_test.items[i].path, ".x360g") || cc_path_has_ext(g_cat_test.items[i].path, ".x360gb");
+	EXPECT(projects == per[CC_SHARE_PROJECTS] && cat_find(&g_cat_test, "hdd:\\Projects\\bundle.x360gb") != NULL);
+	// Bounces are MUSIC.
+	bool bounce = false;
+	for (uint32_t i = 0; i < g_cat_test.count; i++)
+		bounce |= strstr(g_cat_test.items[i].path, "\\Bounces\\") && g_cat_test.items[i].category == CC_SHARE_MUSIC;
+	EXPECT(bounce);
+	EXPECT(cc_peer_catalog_build(NULL, &g_cat_test) >= 3); // projects only
+}
+
+// --- Engine stream input --------------------------------------------------------------------------------
+void cc_audio_host_process_block(uint32_t block_index); // audio_thread.c, host builds
+static cc_engine_t g_stream_engine;
+static cc_audio_stream_t g_test_stream;
+static int16_t g_stream_out[2 * CC_AUDIO_BLOCK];
+static int16_t g_stream_in[2 * 4096];
+
+static void test_stream_ring(void)
+{
+	static cc_song_t song;
+	cc_song_init_default(&song);
+	song.master_volume = 0.0f; // the song is silent: what comes out is the stream alone
+	cc_engine_init(&g_stream_engine);
+	cc_audio_stream_init(&g_test_stream);
+	cc_engine_set_stream(&g_stream_engine, &g_test_stream);
+	EXPECT(cc_audio_stream_buffered(&g_test_stream) == 0 && cc_audio_stream_free(&g_test_stream) == CC_AUDIO_STREAM_FRAMES);
+	const unsigned long heap0 = cc_test_heap_calls();
+	// Push a counting signal in uneven chunks and render: three times around the ring.
+	uint32_t written = 0, read = 0, bad = 0, blocks = 0;
+	const uint32_t total = 3 * CC_AUDIO_STREAM_FRAMES + 1000;
+	while (read < total) {
+		while (written < total && cc_audio_stream_free(&g_test_stream) > 4096) {
+			const uint32_t n = 1 + (written * 7u) % 4000u;
+			for (uint32_t i = 0; i < n; i++) {
+				g_stream_in[2 * i] = (int16_t)((written + i) * 3u);
+				g_stream_in[2 * i + 1] = (int16_t)~((written + i) * 3u);
+			}
+			const uint32_t m = n < total - written ? n : total - written;
+			EXPECT(cc_audio_stream_push(&g_test_stream, g_stream_in, m) == m);
+			written += m;
+		}
+		cc_engine_render(&g_stream_engine, &song, CC_AUDIO_BLOCK, g_stream_out, NULL);
+		blocks++;
+		for (uint32_t i = 0; i < CC_AUDIO_BLOCK && read < total; i++, read++) {
+			const int32_t l = (int16_t)(read * 3u), r = (int16_t)~(read * 3u);
+			bad += abs(g_stream_out[2 * i] - l) > 1 || abs(g_stream_out[2 * i + 1] - r) > 1;
+		}
+	}
+	EXPECT(bad == 0);
+	// Only the last, partial block ran short.
+	EXPECT(g_test_stream.underruns == 1 && g_test_stream.frames_played == total && blocks == (total + CC_AUDIO_BLOCK - 1) / CC_AUDIO_BLOCK);
+	// Underrun: 100 frames then nothing - the rest of the block and the next are silence, counted once.
+	cc_audio_stream_discard(&g_test_stream);
+	cc_engine_render(&g_stream_engine, &song, CC_AUDIO_BLOCK, g_stream_out, NULL);
+	for (uint32_t i = 0; i < CC_AUDIO_BLOCK; i++)
+		g_stream_in[2 * i] = g_stream_in[2 * i + 1] = 20000;
+	EXPECT(cc_audio_stream_push(&g_test_stream, g_stream_in, CC_AUDIO_BLOCK) == CC_AUDIO_BLOCK);
+	cc_engine_render(&g_stream_engine, &song, CC_AUDIO_BLOCK, g_stream_out, NULL); // full block
+	const uint32_t u0 = g_test_stream.underruns;
+	EXPECT(cc_audio_stream_push(&g_test_stream, g_stream_in, 100) == 100);
+	cc_engine_render(&g_stream_engine, &song, CC_AUDIO_BLOCK, g_stream_out, NULL);
+	EXPECT(abs(g_stream_out[2 * 99] - 20000) <= 1 && g_stream_out[2 * 100] == 0 && g_stream_out[2 * 255 + 1] == 0);
+	EXPECT(g_test_stream.underruns == u0 + 1 && g_test_stream.level > 0.6f);
+	cc_engine_render(&g_stream_engine, &song, CC_AUDIO_BLOCK, g_stream_out, NULL);
+	uint32_t nz = 0;
+	for (uint32_t i = 0; i < 2 * CC_AUDIO_BLOCK; i++)
+		nz += g_stream_out[i] != 0;
+	EXPECT(nz == 0 && g_test_stream.underruns == u0 + 1 && g_test_stream.level == 0.0f);
+	// Full ring: push takes what fits; discard drops it all (producer side) and the engine skips it.
+	uint32_t pushed = 0;
+	for (uint32_t k = 0; k < 40; k++)
+		pushed += cc_audio_stream_push(&g_test_stream, g_stream_in, 4096);
+	EXPECT(pushed == CC_AUDIO_STREAM_FRAMES && cc_audio_stream_free(&g_test_stream) == 0);
+	cc_audio_stream_discard(&g_test_stream);
+	EXPECT(cc_audio_stream_buffered(&g_test_stream) == 0);
+	cc_engine_render(&g_stream_engine, &song, CC_AUDIO_BLOCK, g_stream_out, NULL);
+	EXPECT(g_stream_out[0] == 0 && cc_audio_stream_free(&g_test_stream) == CC_AUDIO_STREAM_FRAMES);
+	// Gain.
+	g_test_stream.gain = 0.5f;
+	EXPECT(cc_audio_stream_push(&g_test_stream, g_stream_in, CC_AUDIO_BLOCK) == CC_AUDIO_BLOCK);
+	cc_engine_render(&g_stream_engine, &song, CC_AUDIO_BLOCK, g_stream_out, NULL);
+	EXPECT(abs(g_stream_out[10] - 10000) <= 1);
+	EXPECT(cc_test_heap_calls() == heap0);
+	// Without a stream the engine is untouched (the offline bounce never has one).
+	cc_engine_set_stream(&g_stream_engine, NULL);
+	EXPECT(cc_audio_stream_push(&g_test_stream, g_stream_in, CC_AUDIO_BLOCK) == CC_AUDIO_BLOCK);
+	cc_engine_render(&g_stream_engine, &song, CC_AUDIO_BLOCK, g_stream_out, NULL);
+	EXPECT(g_stream_out[10] == 0 && cc_audio_stream_buffered(&g_test_stream) == CC_AUDIO_BLOCK);
+	// The live engine's input (audio_thread.c): same ring behind cc_audio_stream_*.
+	EXPECT(cc_audio_init());
+	cc_audio_stream_clear();
+	EXPECT(cc_audio_stream_write(g_stream_in, 1000) == 1000 && cc_audio_stream_fill() == 1000 &&
+		cc_audio_stream_space() == CC_AUDIO_STREAM_FRAMES - 1000);
+	cc_audio_host_process_block(1);
+	EXPECT(cc_audio_stream_fill() == 1000 - CC_AUDIO_BLOCK && cc_audio_stream_level() > 0.0f);
+	cc_audio_stream_set_gain(9.0f);
+	EXPECT(cc_audio_stream()->gain == 2.0f);
+	cc_audio_stream_set_gain(1.0f);
+	cc_audio_stream_clear();
+	EXPECT(cc_audio_stream_fill() == 0);
+}
+
+// --- Remote items through the storage front end, clip cache, streaming --------------------------------
+static bool lab_and_preview(void)
+{
+	return !cc_crate_busy() && cc_slot_get(CC_CRATE_PREVIEW_SLOT) != NULL && cc_crate_lab_ready();
+}
+
+static bool bank_open(void)
+{
+	return !cc_crate_busy() && cc_crate_bank()->open;
+}
+
+static bool catalog_ready(void)
+{
+	return cc_storage_peer_catalog()->count > 0;
+}
+
+static cc_song_t g_take;
+static bool project_taken(void)
+{
+	return cc_storage_take_project(&g_take);
+}
+
+static bool movie_loaded(void)
+{
+	return !cc_movie_busy() && cc_movie()->frames > 0;
+}
+
+static bool stream_buffered(void)
+{
+	return cc_audio_stream_fill() > 0 && cc_storage_remote_playing();
+}
+
+static bool stream_stopped(void)
+{
+	return !cc_storage_remote_playing() && cc_worker_idle(cc_stream_worker());
+}
+
+static char g_cache_seen[CC_PATH_MAX];
+static bool cache_changed(void)
+{
+	char p[CC_PATH_MAX];
+	return cc_storage_last_cache(p, sizeof p) && strcmp(p, g_cache_seen) != 0;
+}
+
+static float g_pull_l[100000], g_pull_r[100000];
+
+static void test_peer_storage(void)
+{
+	// Remote library of console "CHROMEKID" in slot 1.
+	build_remote_media();
+	g_fake_count = 0;
+	g_fake_down = false;
+	fake_add(1, 0x100, g_rwav, g_rwav_n);
+	fake_add(1, 0x101, g_rwav24, g_rwav24_n);
+	fake_add(1, 0x102, g_rvob, g_rvob_n);
+	fake_add(1, 0x103, g_rx36g, g_rx36g_n);
+	fake_add(1, 0x104, g_rxwb, g_rxwb_n);
+	memset(&g_fake_lib, 0, sizeof g_fake_lib);
+	lib_add(0x100, CC_SHARE_SAMPLES, "Breakbeat Loop", ".wav", g_rwav_n);
+	lib_add(0x101, CC_SHARE_MUSIC, "Halo 3 OST - 01", ".wav", g_rwav24_n);
+	lib_add(0x102, CC_SHARE_VIDEO, "Concert", ".vob", g_rvob_n);
+	lib_add(0x103, CC_SHARE_PROJECTS, "remote song", ".x360g", g_rx36g_n);
+	lib_add(0x104, CC_SHARE_SAMPLES, "Halo 3 OST", ".xwb", g_rxwb_n);
+	const cc_peer_media_hooks_t hooks = { fake_library, fake_handle };
+	cc_peer_media_set_hooks(&hooks);
+	cc_vfs_set_peer_backend(fake_read_at, fake_size);
+
+	char p[CC_PATH_MAX];
+	EXPECT(cc_storage_remote_path(1, 0x104, p, sizeof p) && !strcmp(p, "peer1:\\00000104.xwb"));
+	EXPECT(!cc_storage_remote_path(1, 0x999, p, sizeof p) && !cc_storage_remote_path(2, 0x104, p, sizeof p));
+	cc_peer_media_label("peer1:\\00000104.xwb", p, sizeof p);
+	EXPECT(!strcmp(p, "PEER CHROMEKID"));
+	cc_peer_media_label("peer3:\\00000104.xwb", p, sizeof p);
+	EXPECT(!strcmp(p, "PEER PEER3"));
+	cc_peer_media_title("peer1:\\00000104.xwb", p, sizeof p);
+	EXPECT(!strcmp(p, "Halo 3 OST.xwb"));
+
+	cc_arena_init(&g_arena, "test-sample", g_arena.base, g_arena.size);
+	cc_slot_set_installer(test_installer);
+	EXPECT(cc_storage_init_with(&g_arena));
+	cc_storage_ui_bind();
+	EXPECT(cc_storage_peer_catalog() != NULL);
+	// The local catalogue is built on the worker once the index is in, and double buffered.
+	EXPECT(tick_until(scan_done, 5000) && tick_until(catalog_ready, 5000));
+	const cc_peer_catalog_t *cat = cc_storage_peer_catalog();
+	EXPECT(cat->count > 0 && cat->generation >= 2 && cat_find(cat, "hdd:\\Music\\Album1\\01.wav") != NULL);
+	const unsigned long heap0 = cc_test_heap_calls();
+
+	// SAMPLES bank: A opens it in the Crate Digger, entries listed under "PEER CHROMEKID".
+	EXPECT(cc_storage_open_remote(1, 0x104));
+	EXPECT(tick_until(bank_open, 3000));
+	const cc_ui_data_t *d = cc_ui_data();
+	EXPECT(d->storage && strstr(d->storage, "PEER CHROMEKID") && strstr(d->storage, "Halo 3 OST"));
+	EXPECT(cc_crate_listing()->count == 1 && !strcmp(cc_crate_listing()->files[0].name, "Halo 3 OST.xwb"));
+	EXPECT(cc_storage_file_total() == cc_crate_bank()->count && d->file_count == cc_crate_bank()->count && d->file_count > 0);
+	// SAMPLES wave: preview decodes into the Chop Lab (byte-exact vs the local copy) and auditions.
+	cc_slot_clear(CC_CRATE_PREVIEW_SLOT);
+	cc_thread_sleep_ms(1);
+	EXPECT(cc_storage_preview_remote(1, 0x100));
+	EXPECT(tick_until(lab_and_preview, 5000));
+	const cc_chop_lab_t *lab = cc_crate_lab();
+	char msg[96];
+	uint32_t ch = 0, rate = 0;
+	const uint32_t fl = cc_crate_decode_file("game:\\PeerTest\\src.wav", 0, g_dec_local, sizeof g_dec_local / 2, &ch, &rate, msg,
+		sizeof msg);
+	EXPECT(lab->src_frames == fl && lab->channels == ch && !memcmp(lab->src, g_dec_local, (size_t)fl * ch * 2) &&
+		!strcmp(lab->name, "Breakbeat Loop.wav") && !strcmp(cc_crate_lab_source_path(), "peer1:\\00000100.wav"));
+	d = cc_ui_data();
+	EXPECT(d->current && strstr(d->current, "BREAKBEAT LOOP"));
+	// Preview slots are never cached.
+	EXPECT(!cc_storage_last_cache(p, sizeof p));
+
+	// Assign a slice of the remote sample to the kick: the clip is cached locally and the slot knows it.
+	static cc_song_t song;
+	cc_song_init_default(&song);
+	cc_lab_set_region(cc_crate_lab(), 1000, 25000);
+	EXPECT(cc_clip_should_cache("peer1:\\00000100.wav") && cc_clip_should_cache("dvd:\\x.wav") &&
+		cc_clip_should_cache("hdd:\\Samples\\Ripped\\Lofi Album\\01.wav") && !cc_clip_should_cache("hdd:\\Samples\\one_shot.wav") &&
+		!cc_clip_should_cache(""));
+	const int32_t slot = cc_crate_assign(&song, 0);
+	EXPECT(slot >= 0 && tick_until(crate_idle, 3000));
+	char cache[CC_PATH_MAX];
+	EXPECT(cc_storage_last_cache(cache, sizeof cache) && cc_str_iprefix(cache, CC_CLIP_CACHE_DIR "\\Breakbeat Loop_") &&
+		cc_path_has_ext(cache, ".wav") && strlen(cc_path_basename(cache)) <= CC_FATX_NAME_MAX);
+	const cc_sample_t *smp = slot >= 0 ? cc_slot_get((uint32_t)slot) : NULL;
+	EXPECT(smp && smp->frames == 24000 && smp->channels == 2);
+	char src[CC_PATH_MAX];
+	EXPECT(slot >= 0 && cc_slot_source((uint32_t)slot, src, sizeof src) && !strcmp(src, cache));
+	size_t n = 0;
+	EXPECT(cc_vfs_read_all(cache, g_big, sizeof g_big, &n));
+	cc_wav_info_t wi;
+	EXPECT(cc_wav_parse(g_big, n, n, &wi) && wi.format == CC_WAVE_PCM && wi.bits == 16 && wi.channels == 2 && wi.rate == 48000 &&
+		wi.frames == 24000);
+	bool exact = smp != NULL;
+	for (uint32_t i = 0; exact && i < 24000u * 2; i++)
+		exact = (int16_t)cc_rd_le16(g_big + wi.data_offset + 2 * i) == smp->data[i] && smp->data[i] == g_dec_local[2000 + i];
+	EXPECT(exact);
+	EXPECT(!cc_vfs_exists("hdd:\\ColdChromeBox360\\Cache\\_part")); // no leftovers
+	// The project refers to the cached clip and re-opens with the peer gone.
+	char proj[CC_PATH_MAX];
+	EXPECT(cc_project_save(&song, "game:\\PeerTest", "cached clip", false, cc_slot_table(), proj, sizeof proj) == CC_PROJECT_OK);
+	EXPECT(cc_vfs_read_all(proj, g_big, sizeof g_big, &n) && memmem(g_big, n, "SREF", 4) && memmem(g_big, n, cache, strlen(cache)));
+	g_fake_down = true;
+	cc_slot_clear((uint32_t)slot);
+	EXPECT(cc_slot_get((uint32_t)slot) == NULL);
+	static cc_song_t back;
+	EXPECT(cc_project_load(proj, &back, true) == CC_PROJECT_OK && back.tracks[0].kit == CC_KIT_USER_WAV &&
+		back.tracks[0].sample_slot == (uint8_t)slot);
+	const cc_sample_t *again = cc_slot_get((uint32_t)slot);
+	EXPECT(again && again->frames == 24000 && again->channels == 2 && again->rate == 48000 &&
+		!memcmp(again->data, g_dec_local + 2000, 24000u * 4));
+	EXPECT(cc_slot_source((uint32_t)slot, src, sizeof src) && !strcmp(src, cache)); // saving again keeps the reference
+	// A missing cache file leaves the slot empty but the project loads.
+	EXPECT(cc_vfs_rename_replace(cache, "game:\\PeerTest\\moved.wav"));
+	cc_slot_clear((uint32_t)slot);
+	EXPECT(cc_project_load(proj, &back, true) == CC_PROJECT_OK && cc_slot_get((uint32_t)slot) == NULL);
+	EXPECT(cc_vfs_rename_replace("game:\\PeerTest\\moved.wav", cache));
+	g_fake_down = false;
+
+	// PROJECTS: loads on the worker, handed over once.
+	EXPECT(cc_storage_open_remote(1, 0x103));
+	EXPECT(tick_until(project_taken, 3000));
+	make_test_song(&g_song);
+	EXPECT(songs_equal(&g_song, &g_take) && !cc_storage_take_project(&g_take));
+	EXPECT(strstr(cc_storage_remote_message(), "loaded") != NULL);
+
+	// VIDEO: the movie player decodes the remote VOB's LPCM; the scrub is heard through the stream input.
+	EXPECT(cc_storage_open_remote(1, 0x102));
+	EXPECT(tick_until(movie_loaded, 3000));
+	cc_movie_t *mv = cc_movie();
+	EXPECT(mv->frames == 40 * 2013 / 4 && mv->pcm[2] == 5);
+	cc_audio_stream_clear();
+	cc_storage_movie_monitor(true);
+	EXPECT(cc_storage_movie_monitoring());
+	cc_movie_set_playing(mv, true);
+	cc_storage_tick();
+	EXPECT(cc_audio_stream_fill() == CC_AUDIO_RATE / 20);
+	const uint32_t pulled = cc_audio_stream_pull(cc_audio_stream(), g_pull_l, g_pull_r, 1000, 1.0f);
+	EXPECT(pulled == 1000 && fabsf(g_pull_l[0]) < 1e-6f); // first frame of the movie is 0 / 7
+	cc_storage_tick();
+	EXPECT(cc_audio_stream_fill() == CC_AUDIO_RATE / 20);
+	// IN-OUT to a drum track: bounced on the worker, cached.
+	mv->in = 4800;
+	mv->in_set = true;
+	mv->out = 9600;
+	mv->out_set = true;
+	cc_str_copy(g_cache_seen, sizeof g_cache_seen, cache);
+	const int32_t mslot = cc_storage_movie_assign(&song, 1);
+	EXPECT(mslot >= 0 && song.tracks[1].kit == CC_KIT_USER_WAV && song.tracks[1].sample_slot == (uint8_t)mslot);
+	EXPECT(tick_until(cache_changed, 3000));
+	const cc_sample_t *ms = mslot >= 0 ? cc_slot_get((uint32_t)mslot) : NULL;
+	EXPECT(ms && ms->frames == 4800 && ms->data[0] == (int16_t)(4800 * 5));
+	EXPECT(mslot >= 0 && cc_slot_source((uint32_t)mslot, src, sizeof src) && strstr(src, "\\Concert_0s_") != NULL &&
+		cc_vfs_exists(src));
+	cc_storage_movie_monitor(false);
+	cc_storage_tick();
+	EXPECT(cc_audio_stream_fill() == 0);
+
+	// MUSIC: streamed into the engine's input, decoded ahead, 44.1 kHz resampled to 48 kHz.
+	EXPECT(cc_storage_open_remote(1, 0x101)); // a MUSIC .wav streams
+	EXPECT(tick_until(stream_buffered, 3000));
+	cc_storage_remote_status(p, sizeof p);
+	EXPECT(strstr(p, "STREAMING") && strstr(p, "Halo 3 OST - 01") && strstr(p, "from CHROMEKID") && strstr(p, "BUF"));
+	memset(g_pull_l, 0, sizeof g_pull_l);
+	memset(g_pull_r, 0, sizeof g_pull_r);
+	// Drain like the engine would: the whole track arrives (30000 frames at 44.1 kHz = ~32653 at 48 kHz).
+	uint32_t total = 0;
+	for (int k = 0; k < 400 && (cc_storage_remote_playing() || cc_audio_stream_fill()); k++) {
+		total += cc_audio_stream_pull(cc_audio_stream(), g_pull_l + total, g_pull_r + total, 4096, 1.0f);
+		cc_thread_sleep_ms(2);
+	}
+	EXPECT(total >= 32640 && total <= 32660 && !cc_storage_remote_playing());
+	// 48 kHz track: sample-exact through the ring (pull mixes into its buffers: start from silence).
+	memset(g_pull_l, 0, sizeof g_pull_l);
+	memset(g_pull_r, 0, sizeof g_pull_r);
+	EXPECT(cc_storage_play_media("peer1:\\00000100.wav", "Breakbeat Loop"));
+	total = 0;
+	for (int k = 0; k < 2000 && (cc_storage_remote_playing() || cc_audio_stream_fill() || !cc_worker_idle(cc_stream_worker())); k++) {
+		total += cc_audio_stream_pull(cc_audio_stream(), g_pull_l + total, g_pull_r + total,
+			total + 4096 <= 96000 ? 4096 : 96000 - total, 1.0f);
+		cc_thread_sleep_ms(1);
+		if (total >= 96000)
+			break;
+	}
+	uint32_t wrong = 0;
+	for (uint32_t i = 0; i < total; i++)
+		wrong += (int32_t)lrintf(g_pull_l[i] * 32768.0f) != g_dec_local[2 * i] ||
+			(int32_t)lrintf(g_pull_r[i] * 32768.0f) != g_dec_local[2 * i + 1];
+	EXPECT(total == 96000 && wrong == 0);
+	EXPECT(tick_until(stream_stopped, 3000));
+	// Stop mid-song: the buffered audio is dropped at once.
+	EXPECT(cc_storage_play_remote(1, 0x101) && tick_until(stream_buffered, 3000));
+	cc_storage_stop_remote();
+	EXPECT(tick_until(stream_stopped, 3000) && cc_audio_stream_fill() == 0);
+	cc_storage_remote_status(p, sizeof p);
+	EXPECT(p[0] == 0);
+	EXPECT(!cc_storage_play_remote(1, 0x102)); // a video is not a song
+	EXPECT(!cc_storage_open_remote(1, 0x999));
+	EXPECT(cc_test_heap_calls() == heap0);
+
+	cc_ui_data_bind(NULL);
+	cc_storage_shutdown();
+	cc_peer_media_set_hooks(NULL);
+	cc_vfs_set_peer_backend(NULL, NULL);
+}
+
 void test_suite_storage_crate(void)
 {
 	const int passed0 = g_passed, failed0 = g_failed;
@@ -1725,6 +2397,11 @@ void test_suite_storage_crate(void)
 	RUN(test_movie);
 	RUN(test_vault);
 	RUN(test_storage_provider);
+	RUN(test_peer_vfs);
+	RUN(test_peer_decode);
+	RUN(test_peer_catalog);
+	RUN(test_stream_ring);
+	RUN(test_peer_storage);
 	cc_ui_data_bind(NULL);
 	if (!getenv("CC_KEEP_TMP"))
 		nftw(g_root, rm_cb, 16, FTW_DEPTH | FTW_PHYS);

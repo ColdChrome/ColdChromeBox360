@@ -5,6 +5,7 @@
 
 #include "../audio/dsp_drum.h"
 #include "../audio/dsp_drumkit.h"
+#include "peer_media.h"
 #include "sample_mem.h"
 
 // --- Transients ----------------------------------------------------------------------------------
@@ -464,6 +465,14 @@ const int16_t *cc_lab_region(const cc_chop_lab_t *lab, uint32_t *frames)
 
 bool cc_lab_export(cc_chop_lab_t *lab, uint32_t slot, bool from_worker)
 {
+	return cc_lab_export_ex(lab, slot, from_worker, NULL, NULL, 0);
+}
+
+bool cc_lab_export_ex(cc_chop_lab_t *lab, uint32_t slot, bool from_worker, const char *cache_name, char *cache_path,
+	size_t cache_path_size)
+{
+	if (cache_path && cache_path_size)
+		cache_path[0] = 0;
 	uint32_t frames = 0;
 	const int16_t *region = cc_lab_region(lab, &frames);
 	if (!region || frames < 2 || slot >= CC_SAMPLER_SLOTS)
@@ -480,6 +489,16 @@ bool cc_lab_export(cc_chop_lab_t *lab, uint32_t slot, bool from_worker)
 		n = cc_resample_pitch(region, frames, lab->channels, (float)lab->pitch, dst, out_frames);
 	else
 		memcpy(dst, region, (size_t)frames * lab->channels * sizeof(int16_t));
+	if (cache_name) {
+		// Remote / freshly ripped source: keep a local copy the project can refer to (peer_media.h).
+		// Written from the reservation before it goes live, so nothing can replace it meanwhile.
+		char path[CC_PATH_MAX];
+		if (cc_clip_cache_write(cache_name, dst, n, lab->channels, lab->rate, path, sizeof path)) {
+			cc_slot_set_source(ticket, path);
+			if (cache_path)
+				cc_str_copy(cache_path, cache_path_size, path);
+		}
+	}
 	if (from_worker)
 		return cc_slot_commit_deferred(slot, ticket, n, lab->channels, lab->rate, 60);
 	return cc_slot_commit(slot, ticket, n, lab->channels, lab->rate, 60) != NULL;

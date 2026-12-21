@@ -16,6 +16,10 @@
 //           8 tracks x 64 steps x {velocity, pitch, flags, chord}                         (2060 B)
 //     CHAN  length u16 + 2 pad, then per block: pattern, bars, mute mask, pad u8, energy start/
 //           end, filter start/end f32                                                     (20 B each)
+//     SREF  (.x360g, optional) slot, channels, root note, pad u8, rate u32, frames u32, then a
+//           NUL-terminated vfs path of a 16-bit WAV holding that slot's sample (the clip cache,
+//           peer_media.h: clips from a peer, a rip or a movie bounce). Loading reads the WAV into the
+//           slot; a missing file leaves the slot empty (not an error). Older readers skip it.
 //     SMPL  (.x360gb only) slot, channels, root note, pad u8, rate u32, frames u32, WAV bytes u32,
 //           then the sample as a complete little-endian RIFF WAV (16-bit), so a bundle's samples
 //           can be pulled out with any tool.
@@ -79,12 +83,16 @@ cc_project_result_t cc_project_decode(const uint8_t *buf, size_t len, cc_song_t 
 
 // --- Files -----------------------------------------------------------------------------------------
 // Saves <dir>\<name>.x360g (bundle: .x360gb with every USER WAV sample the song's tracks use, from
-// slots). Creates the folder. out_path receives the full path. slots may be NULL for no samples.
+// slots; plain: an SREF path for every used slot whose sample has a source file, cc_slot_source).
+// Creates the folder. out_path receives the full path. slots may be NULL for no samples.
 cc_project_result_t cc_project_save(const cc_song_t *song, const char *dir, const char *name, bool bundle,
 	const cc_sample_t *const *slots, char *out_path, size_t out_size);
 // Loads either kind. With install_samples, a bundle's samples go into their slots (sample_mem.h)
 // only after the whole file validated.
 cc_project_result_t cc_project_load(const char *path, cc_song_t *song, bool install_samples);
+// As cc_project_load; from_worker queues the sample installs for Core 0's cc_slot_flush
+// (cc_storage_tick) instead of sending engine commands from the worker. path may be on a peer drive.
+cc_project_result_t cc_project_load_ex(const char *path, cc_song_t *song, bool install_samples, bool from_worker);
 // Quick Menu "Quick Save (.x360g)": game:\Projects\<song name>.x360g. Synchronous (one ~10-70 KB
 // write).
 bool cc_project_quick_save(const cc_song_t *song, char *out_path, size_t n);

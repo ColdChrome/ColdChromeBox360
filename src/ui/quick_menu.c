@@ -20,10 +20,11 @@
 
 #include "../core/cc_log.h"
 #include "../sequencer/history.h"
+#include "../storage/disc_ripper.h"
 #include "ui_internal.h"
 
 enum {
-	QM_ROWS = CC_QM_THEME + 1, // selectable rows (the extraction card is driven by X / Y)
+	QM_ROWS = CC_QM_ROW_COUNT, // selectable rows (the extraction card is driven by X / Y)
 	QM_VISIBLE = 6,
 };
 
@@ -62,7 +63,13 @@ static void preview_line(const cc_cmd_info_t *c, char *out, size_t n)
 
 static uint32_t first_row(const cc_ui_t *ui)
 {
-	return ui->qm_sel >= QM_VISIBLE ? ui->qm_sel - (QM_VISIBLE - 1) : 0;
+	// The window input keeps around the cursor (qm_scroll), clamped so the cursor is always in it.
+	uint32_t f = ui->qm_scroll;
+	if (ui->qm_sel < f)
+		f = ui->qm_sel;
+	if (ui->qm_sel >= f + QM_VISIBLE)
+		f = ui->qm_sel - (QM_VISIBLE - 1);
+	return f > QM_ROWS - QM_VISIBLE ? QM_ROWS - QM_VISIBLE : f;
 }
 
 static const char *row_label(const cc_ui_t *ui, uint32_t row, char *buf, size_t n, bool light)
@@ -90,6 +97,22 @@ static const char *row_label(const cc_ui_t *ui, uint32_t row, char *buf, size_t 
 		return "Reset Track";
 	case CC_QM_PANIC:
 		return "Panic (Stop All Audio)";
+	case CC_QM_SHARE:
+		snprintf(buf, n, "Share My Library on LAN [%s]", cc_ui_peers()->share_enabled() ? "ON" : "OFF");
+		return buf;
+	case CC_QM_SHARE_MUSIC:
+	case CC_QM_SHARE_VIDEOS:
+	case CC_QM_SHARE_SAMPLES:
+	case CC_QM_SHARE_PROJECTS: {
+		static const char *const k[CC_SHARE_COUNT] = { "Music", "Videos", "Samples", "Projects" };
+		const cc_share_cat_t c = (cc_share_cat_t)(row - CC_QM_SHARE_MUSIC);
+		snprintf(buf, n, "    Share %s [%s]", k[c], cc_ui_peers()->share_category(c) ? "ON" : "OFF");
+		return buf;
+	}
+	case CC_QM_ADD_PEER:
+		return "Add Console by IP...";
+	case CC_QM_REFRESH_PEERS:
+		return "Refresh Network Peers";
 	default:
 		return cc_theme_target() == CC_THEME_DARK ? "Toggle Theme (Light)" : "Toggle Theme (Dark)";
 	}
@@ -97,6 +120,8 @@ static const char *row_label(const cc_ui_t *ui, uint32_t row, char *buf, size_t 
 
 static bool row_enabled(uint32_t row)
 {
+	if (row >= CC_QM_SHARE_MUSIC && row <= CC_QM_SHARE_PROJECTS)
+		return cc_ui_peers()->share_enabled(); // still toggleable; greyed while sharing is off
 	if (row == CC_QM_UNDO)
 		return cc_history_count() > 0;
 	if (row == CC_QM_REDO)
@@ -107,8 +132,35 @@ static bool row_enabled(uint32_t row)
 static cc_icon_t row_icon(uint32_t row)
 {
 	static const cc_icon_t k[QM_ROWS] = { CC_ICON_UNDO, CC_ICON_REDO, CC_ICON_COPY, CC_ICON_SAVE, CC_ICON_RESET,
-		CC_ICON_DOT, CC_ICON_GEAR };
+		CC_ICON_DOT, CC_ICON_GEAR, CC_ICON_GLOBE, CC_ICON_NOTE, CC_ICON_DISC, CC_ICON_WAVE, CC_ICON_FILE, CC_ICON_PEOPLE,
+		CC_ICON_SIGNAL };
 	return k[row % QM_ROWS];
+}
+
+// Detail line of the network rows (light layout's tall selected row).
+static void qm_peer_sub(uint32_t row, char *sub, size_t n)
+{
+	const cc_peer_view_t *v = ui_peer_view();
+	const cc_ui_peer_source_t *src = cc_ui_peers();
+	if (row == CC_QM_SHARE) {
+		if (!v->online)
+			snprintf(sub, n, "[NETWORK OFFLINE]");
+		else
+			snprintf(sub, n, "[%s @ %s]", v->my_handle[0] ? v->my_handle : "ME", v->my_ip_text);
+	} else if (row >= CC_QM_SHARE_MUSIC && row <= CC_QM_SHARE_PROJECTS) {
+		const cc_share_cat_t c = (cc_share_cat_t)(row - CC_QM_SHARE_MUSIC);
+		if (src->share_enabled())
+			snprintf(sub, n, "[Peers %s stream your %s]", src->share_category(c) ? "can" : "can't", cc_share_cat_name(c));
+		else
+			snprintf(sub, n, "[Sharing OFF: %s hidden]", cc_share_cat_name(c));
+	} else if (row == CC_QM_ADD_PEER) {
+		snprintf(sub, n, "[D-Pad Octet Editor / Y Keyboard]");
+	} else {
+		if (v->online)
+			snprintf(sub, n, "[%u Console%s Found]", (unsigned)v->peer_count, v->peer_count == 1 ? "" : "s");
+		else
+			snprintf(sub, n, "[NETWORK OFFLINE]");
+	}
 }
 
 // --- Input -------------------------------------------------------------------------------------------
@@ -126,12 +178,36 @@ static void execute(cc_ui_t *ui, uint32_t row)
 		ui_copy_paste(ui);
 		break;
 	case CC_QM_QUICK_SAVE: {
-		char path[96];
-		if (cc_ui_quick_save_stub(&ui->song, path, sizeof path)) {
-			char msg[128];
+		char path[96] = "";
+		char msg[128];
+		if (cc_ui_quick_save(&ui->song, path, sizeof path))
 			snprintf(msg, sizeof msg, "Saved %s", path);
-			ui_set_status(ui, msg);
-		}
+		else
+			snprintf(msg, sizeof msg, "Quick Save failed: %s", path);
+		ui_set_status(ui, msg);
+		break;
+	}
+	case CC_QM_SHARE:
+		ui_share_toggle(ui, -1);
+		break;
+	case CC_QM_SHARE_MUSIC:
+	case CC_QM_SHARE_VIDEOS:
+	case CC_QM_SHARE_SAMPLES:
+	case CC_QM_SHARE_PROJECTS:
+		ui_share_toggle(ui, (int)(row - CC_QM_SHARE_MUSIC));
+		break;
+	case CC_QM_ADD_PEER:
+		ui_ip_open(ui);
+		break;
+	case CC_QM_REFRESH_PEERS: {
+		ui_peers_refresh_all();
+		char msg[64];
+		const cc_peer_view_t *v = ui_peer_view();
+		if (!v->online)
+			snprintf(msg, sizeof msg, "Network offline - nothing to refresh");
+		else
+			snprintf(msg, sizeof msg, "Refreshing %u console%s", (unsigned)v->peer_count, v->peer_count == 1 ? "" : "s");
+		ui_set_status(ui, msg);
 		break;
 	}
 	case CC_QM_RESET_TRACK:
@@ -153,18 +229,26 @@ void qm_input(cc_ui_t *ui, const cc_pad_state_t *pad)
 		ui->qm_sel = ui->qm_sel == 0 ? QM_ROWS - 1 : ui->qm_sel - 1;
 	if (cc_pad_pressed(pad, CC_BTN_DPAD_DOWN))
 		ui->qm_sel = (ui->qm_sel + 1) % QM_ROWS;
+	ui->qm_scroll = first_row(ui);
 	if (cc_pad_pressed(pad, CC_BTN_A))
 		execute(ui, ui->qm_sel % QM_ROWS);
 
 	const cc_ui_rip_t *x = &cc_ui_data()->extraction;
 	if (x->active) {
 		// 11's legend: X pauses / resumes the extraction, Y cancels the rip.
+		// The live rip is the storage ripper's; without one running it's the placeholder simulation.
 		if (cc_pad_pressed(pad, CC_BTN_X)) {
-			cc_ui_data_extraction_pause(!x->paused);
+			if (cc_ripper_active())
+				cc_ripper_toggle_pause();
+			else
+				cc_ui_data_extraction_pause(!x->paused);
 			ui_set_status(ui, x->paused ? "Extraction paused" : "Extraction resumed");
 		}
 		if (cc_pad_pressed(pad, CC_BTN_Y)) {
-			cc_ui_data_extraction_cancel();
+			if (cc_ripper_active())
+				cc_ripper_cancel();
+			else
+				cc_ui_data_extraction_cancel();
 			ui_set_status(ui, "Extraction cancelled");
 		}
 	} else {
@@ -406,6 +490,8 @@ static void draw_light(const cc_ui_t *ui, const cc_ui_rip_t *rip)
 				snprintf(sub, sizeof sub, "[game:\\Projects\\]");
 			} else if (row == CC_QM_RESET_TRACK) {
 				snprintf(sub, sizeof sub, "[%s]", cc_track_info[ui->cursor_track % CC_TRACKS].label);
+			} else if (row >= CC_QM_SHARE && row <= CC_QM_REFRESH_PEERS) {
+				qm_peer_sub(row, sub, sizeof sub);
 			}
 			if (sub[0])
 				cc_txt(CC_FONT_R14, 375, y + 33, rgb(0x2F4A14), sub);

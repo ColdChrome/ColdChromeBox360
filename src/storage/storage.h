@@ -19,14 +19,15 @@
 #include "../ui/ui_data.h"
 #include "file_browser.h"
 
-// Carves sample RAM from CC_ARENA_SAMPLE, starts the "storage" and "ripper" workers on hw thread
-// 4, loads the crate index cache (a first scan starts if there is none) and probes dvd:.
+// Carves sample RAM from CC_ARENA_SAMPLE, starts the "storage", "ripper" and "stream" workers on hw
+// thread 4, loads the crate index cache (a first scan starts if there is none) and probes dvd:.
 bool cc_storage_init(void);
 // Same with an explicit sample arena (tests).
 bool cc_storage_init_with(cc_arena_t *sample_arena);
 void cc_storage_shutdown(void);
 // Core 0, once per frame: drains worker results, installs finished slot exports, refreshes the
-// vault after a rescan, and rebuilds the UI strings.
+// vault after a rescan, publishes the peer catalogue when the index changed (peer_media.h), feeds
+// the movie scrub monitor, and rebuilds the UI strings.
 void cc_storage_tick(void);
 
 // UI data.

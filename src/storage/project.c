@@ -18,6 +18,7 @@
 #define FOURCC_PATN CC_FOURCC('P', 'A', 'T', 'N')
 #define FOURCC_CHAN CC_FOURCC('C', 'H', 'A', 'N')
 #define FOURCC_SMPL CC_FOURCC('S', 'M', 'P', 'L')
+#define FOURCC_SREF CC_FOURCC('S', 'R', 'E', 'F')
 
 enum {
 	SONG_BYTES = 80,
@@ -25,6 +26,8 @@ enum {
 	PATTERN_BYTES = 12 + CC_TRACKS * CC_STEPS_MAX * 4,
 	BLOCK_BYTES = 20,
 	SMPL_HEADER = 16,
+	SREF_HEADER = 12,
+	SREF_IO = 64 * 1024,
 };
 
 const char *cc_project_result_name(cc_project_result_t r)
@@ -269,6 +272,23 @@ static bool write_sample(pw_t *w, uint32_t slot, const cc_sample_t *smp)
 	return w->ok;
 }
 
+// A slot whose PCM also lives in a file (the clip cache): the path, so a plain .x360g re-opens with
+// its samples (and without the peer they came from).
+static void write_sample_ref(pw_t *w, uint32_t slot, const cc_sample_t *smp, const char *path)
+{
+	const uint32_t n = (uint32_t)strlen(path) + 1;
+	const uint32_t len = SREF_HEADER + n;
+	pw_chunk(w, FOURCC_SREF, len);
+	pw_u8(w, (uint8_t)slot);
+	pw_u8(w, smp->channels);
+	pw_u8(w, smp->root_note);
+	pw_u8(w, 0);
+	pw_u32(w, smp->rate);
+	pw_u32(w, smp->frames);
+	pw_bytes(w, path, n);
+	pw_pad(w, len);
+}
+
 static void write_header(uint8_t *h, uint32_t flags, uint32_t chunks, uint32_t payload, uint32_t crc)
 {
 	cc_wr_be32(h + 0x00, CC_X36G_MAGIC);
@@ -451,6 +471,58 @@ typedef struct {
 	uint8_t root;
 } pending_sample_t;
 
+static uint8_t g_sref_io[SREF_IO];
+
+// Loads a 16-bit (or any cc_wav_parse format) WAV the SREF chunk names into a reservation. False
+// (nothing reserved) if the file is missing or unreadable: the slot then stays empty.
+static bool load_sample_ref(const char *path, pending_sample_t *ps)
+{
+	cc_file_t f;
+	if (!cc_file_open_read(&f, path))
+		return false;
+	const uint64_t size = cc_file_size(&f);
+	size_t got = cc_file_read(&f, g_sref_io, 4096);
+	cc_wav_info_t wi;
+	if (!cc_wav_parse(g_sref_io, got, size, &wi) || !wi.frames) {
+		cc_file_close(&f);
+		return false;
+	}
+	const uint32_t ch = cc_wav_out_channels(&wi);
+	int16_t *dst = cc_slot_reserve(wi.frames, ch, &ps->ticket);
+	if (!dst) {
+		cc_file_close(&f);
+		return false;
+	}
+	const uint32_t unit = wi.block_align, fpu = cc_wav_frame_quantum(&wi);
+	const uint32_t per = (uint32_t)(sizeof g_sref_io / unit);
+	uint32_t done = 0;
+	uint64_t off = wi.data_offset;
+	while (done < wi.frames) {
+		uint32_t units = (wi.frames - done + fpu - 1) / fpu;
+		if (units > per)
+			units = per;
+		const size_t r = cc_file_pread(&f, g_sref_io, (size_t)units * unit, off);
+		const uint32_t ok = (uint32_t)(r / unit);
+		if (!ok)
+			break;
+		uint32_t frames = ok * fpu;
+		if (frames > wi.frames - done)
+			frames = wi.frames - done;
+		done += cc_wav_convert(&wi, g_sref_io, frames, dst + (size_t)done * ch);
+		off += (uint64_t)ok * unit;
+	}
+	cc_file_close(&f);
+	if (done < 2) {
+		cc_slot_abort(ps->ticket);
+		return false;
+	}
+	cc_slot_set_source(ps->ticket, path);
+	ps->frames = done;
+	ps->channels = ch;
+	ps->rate = wi.rate;
+	return true;
+}
+
 static cc_song_t g_scratch; // decode target; copied out only when the whole file validated
 
 // The shared decoder: memory (r->mem) or file. samples may be NULL (bundle samples skipped).
@@ -548,6 +620,22 @@ static cc_project_result_t decode(const pr_t *r, cc_song_t *song, pending_sample
 				ps->root = sh[2];
 				(*sample_count)++;
 			}
+		} else if (id == FOURCC_SREF) {
+			uint8_t sh[SREF_HEADER];
+			char path[CC_PATH_MAX];
+			const uint32_t plen = len > SREF_HEADER ? len - SREF_HEADER : 0;
+			if (len <= SREF_HEADER || plen > sizeof path || !pr_read(r, body, sh, sizeof sh) ||
+				!pr_read(r, body + SREF_HEADER, path, plen) || path[plen - 1] != 0 || sh[0] >= CC_SAMPLER_SLOTS)
+				return CC_PROJECT_ERR_CHUNK;
+			if (samples && sample_count) {
+				pending_sample_t *ps = &samples[*sample_count];
+				ps->slot = sh[0];
+				ps->root = sh[2];
+				if (load_sample_ref(path, ps))
+					(*sample_count)++;
+				else
+					CC_LOGW("project", "sample for slot %u not found: %s", (unsigned)sh[0], path);
+			}
 		}
 		// Unknown chunk ids: skipped (forward compatibility).
 		if (res != CC_PROJECT_OK)
@@ -613,6 +701,19 @@ cc_project_result_t cc_project_save(const cc_song_t *song, const char *dir, cons
 			write_sample(&w, tr->sample_slot, slots[tr->sample_slot]);
 		}
 	}
+	if (!bundle && slots) {
+		// Samples with a file behind them (cached clips): referenced by path.
+		uint64_t written = 0;
+		for (uint32_t t = 0; t < CC_TRACKS; t++) {
+			const cc_track_t *tr = &song->tracks[t];
+			char src[CC_PATH_MAX];
+			if (tr->kit != CC_KIT_USER_WAV || tr->sample_slot >= CC_SAMPLER_SLOTS || !slots[tr->sample_slot] ||
+				(written >> tr->sample_slot) & 1u || !cc_slot_source(tr->sample_slot, src, sizeof src))
+				continue;
+			written |= 1ull << tr->sample_slot;
+			write_sample_ref(&w, tr->sample_slot, slots[tr->sample_slot], src);
+		}
+	}
 	const uint32_t payload = (uint32_t)(w.pos - CC_X36G_HEADER);
 	write_header(header, bundle ? CC_X36G_FLAG_BUNDLE : 0, w.chunks, payload, cc_crc32_end(w.crc));
 	bool ok = w.ok && cc_file_pwrite(&f, header, sizeof header, 0);
@@ -629,6 +730,11 @@ cc_project_result_t cc_project_save(const cc_song_t *song, const char *dir, cons
 
 cc_project_result_t cc_project_load(const char *path, cc_song_t *song, bool install_samples)
 {
+	return cc_project_load_ex(path, song, install_samples, false);
+}
+
+cc_project_result_t cc_project_load_ex(const char *path, cc_song_t *song, bool install_samples, bool from_worker)
+{
 	cc_file_t f;
 	if (!cc_file_open_read(&f, path))
 		return CC_PROJECT_ERR_IO;
@@ -638,7 +744,10 @@ cc_project_result_t cc_project_load(const char *path, cc_song_t *song, bool inst
 	cc_project_result_t res = decode(&r, song, install_samples ? pending : NULL, &n);
 	cc_file_close(&f);
 	for (uint32_t i = 0; i < n; i++) {
-		if (res == CC_PROJECT_OK)
+		if (res == CC_PROJECT_OK && from_worker)
+			cc_slot_commit_deferred(pending[i].slot, pending[i].ticket, pending[i].frames, pending[i].channels,
+				pending[i].rate, pending[i].root);
+		else if (res == CC_PROJECT_OK)
 			cc_slot_commit(pending[i].slot, pending[i].ticket, pending[i].frames, pending[i].channels, pending[i].rate,
 				pending[i].root);
 		else
